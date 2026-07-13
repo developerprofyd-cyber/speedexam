@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+motor
+pymongo
+python-jose[cryptography]
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+python-multipart
+pydantic
+pydantic-settings
+email-validator
+python-dotenv
+reportlab
+openpyxl

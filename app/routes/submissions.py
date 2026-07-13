@@ -1,0 +1,70 @@
+from datetime import datetime
+from bson import ObjectId
+from fastapi import APIRouter, HTTPException
+from app.database.mongodb import db
+
+from app.models.submission import (
+    SubmissionCreate
+)
+
+from app.services.scoring import (
+    calculate_score
+)
+from app.services.ranking import generate_rankings
+
+router = APIRouter(
+    prefix="/submissions",
+    tags=["Submissions"]
+)
+
+
+
+@router.post("/submit")
+async def submit_quiz(submission: SubmissionCreate):
+    if not ObjectId.is_valid(submission.quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+
+    quiz = await db.quizzes.find_one({"_id": ObjectId(submission.quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    existing_submission = await db.submissions.find_one({
+        "quiz_id": submission.quiz_id,
+        "student_id": submission.student_id
+    })
+    if existing_submission:
+        raise HTTPException(
+            status_code=400,
+            detail="Quiz already submitted by this student"
+        )
+
+    answers = [
+        answer.normalized()
+        for answer in submission.answers
+    ]
+
+    result = await calculate_score(
+        submission.quiz_id,
+        answers
+    )
+
+    payload = {
+        "quiz_id": submission.quiz_id,
+        "student_id": submission.student_id,
+        "answers": answers,
+        "time_taken": submission.time_taken,
+        "warnings": submission.warnings,
+        "score": result["score"],
+        "percentage": result["percentage"],
+        "submitted_at": datetime.utcnow()
+    }
+
+    insert_result = await db.submissions.insert_one(payload)
+    await generate_rankings(submission.quiz_id)
+
+    return {
+        "message": "Quiz submitted successfully",
+        "submission_id": str(insert_result.inserted_id),
+        "score": result["score"],
+        "percentage": result["percentage"]
+    }

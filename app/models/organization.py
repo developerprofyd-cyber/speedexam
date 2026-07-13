@@ -1,0 +1,22 @@
+from pydantic import BaseModel, EmailStr
+from typing import Optional
+
+
+class OrganizationRegister(BaseModel):
+    name: str
+    contact_email: EmailStr
+    password: str
+
+
+class OrganizationLogin(BaseModel):
+    contact_email: EmailStr
+    password: str
+
+
+class OrganizationOTPVerify(BaseModel):
+    contact_email: EmailStr
+    otp: str
+
+
+class OrganizationOTPResend(BaseModel):
+    contact_email: EmailStr

@@ -1,0 +1,800 @@
+from datetime import datetime
+from uuid import uuid4
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+from app.database.mongodb import db
+from bson import ObjectId
+from io import BytesIO, StringIO
+import csv
+from app.models.user import UserCreate
+from app.core.security import hash_password
+from app.services.scoring import is_correct_answer
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter, landscape
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from openpyxl import Workbook
+
+router = APIRouter(
+    prefix="/students",
+    tags=["Students"]
+)
+
+
+def _count_correct_wrong(answers, questions):
+    question_map = {
+        q["id"]: q
+        for q in questions
+    }
+    correct = 0
+    wrong = 0
+
+    for answer in answers:
+        question = question_map.get(answer.get("question_id"))
+        if not question:
+            continue
+
+        if is_correct_answer(answer, question):
+            correct += 1
+        else:
+            wrong += 1
+
+    return correct, wrong
+
+
+async def _build_student_result_rows(student_id: str):
+    results = []
+    student = await db.users.find_one({"student_id": student_id})
+    student_name = student.get("name") if student else None
+
+    async for submission in db.submissions.find({"student_id": student_id}):
+        quiz = await db.quizzes.find_one(
+            {"_id": ObjectId(submission["quiz_id"])}
+        )
+        correct, wrong = _count_correct_wrong(
+            submission.get("answers", []),
+            quiz.get("questions", []) if quiz else []
+        )
+        results.append({
+            "student_id": submission["student_id"],
+            "student_name": student_name,
+            # "quiz_id": submission["quiz_id"],
+            "quiz_title": quiz.get("title") if quiz else None,
+            "score": submission.get("score", 0),
+            "percentage": submission.get("percentage", 0),
+            "time_taken": submission.get("time_taken", 0),
+            "warnings": submission.get("warnings", 0),
+            "rank": submission.get("rank"),
+            # "correct_answers": correct,
+            # "wrong_answers": wrong
+        })
+
+    return results
+
+
+async def _build_quiz_result_rows(quiz_id: str):
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    results = []
+    async for submission in db.submissions.find({"quiz_id": quiz_id}):
+        student = await db.users.find_one({"student_id": submission["student_id"]})
+        correct, wrong = _count_correct_wrong(
+            submission.get("answers", []),
+            quiz.get("questions", [])
+        )
+        results.append({
+            "student_id": submission["student_id"],
+            "student_name": student.get("name") if student else None,
+            # "quiz_id": submission["quiz_id"],
+            "quiz_title": quiz.get("title"),
+            "score": submission.get("score", 0),
+            "percentage": submission.get("percentage", 0),
+            "time_taken": submission.get("time_taken", 0),
+            "warnings": submission.get("warnings", 0),
+            "rank": submission.get("rank"),
+            # "correct_answers": correct,
+            # "wrong_answers": wrong
+        })
+
+    return results
+
+
+def _create_csv(rows):
+    output = StringIO()
+    writer = csv.writer(output)
+
+    writer.writerow([
+        "Student ID",
+        "Student Name",
+        "Quiz Title",
+        "Score",
+        "Percentage",
+        "Time Taken",
+        "Warnings",
+        "Rank"
+    ])
+
+    for row in rows:
+        writer.writerow([
+            row.get("student_id"),
+            row.get("student_name"),
+            row.get("quiz_title"),
+            row.get("score"),
+            row.get("percentage"),
+            row.get("time_taken"),
+            row.get("warnings"),
+            row.get("rank")
+        ])
+
+    output.seek(0)
+    return output.getvalue().encode("utf-8")
+
+
+def _create_excel(rows):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Results"
+
+    sheet.append([
+        "Student ID",
+        "Student Name",
+        # "Quiz ID",
+        "Quiz Title",
+        "Score",
+        "Percentage",
+        "Time Taken",
+        "Warnings",
+        "Rank",
+        # "Correct Answers",
+        # "Wrong Answers"
+    ])
+
+    for row in rows:
+        sheet.append([
+            row.get("student_id"),
+            row.get("student_name"),
+            # row.get("quiz_id"),
+            row.get("quiz_title"),
+            row.get("score"),
+            row.get("percentage"),
+            row.get("time_taken"),
+            row.get("warnings"),
+            row.get("rank"),
+            # row.get("correct_answers"),
+            # row.get("wrong_answers")
+        ])
+
+    sheet.column_dimensions['A'].width = 12
+    sheet.column_dimensions['B'].width = 15
+    sheet.column_dimensions['C'].width = 20
+    sheet.column_dimensions['D'].width = 8
+    sheet.column_dimensions['E'].width = 12
+    sheet.column_dimensions['F'].width = 12
+    sheet.column_dimensions['G'].width = 10
+    sheet.column_dimensions['H'].width = 8
+
+    buffer = BytesIO()
+    workbook.save(buffer)
+    buffer.seek(0)
+    return buffer
+
+
+def _create_pdf(rows, title="Student Results"):
+    buffer = BytesIO()
+    width, height = landscape(letter)
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(letter),
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40
+    )
+
+    columns = [
+        "Student ID",
+        "Student Name",
+        # "Quiz ID",
+        "Quiz Title",
+        "Score",
+        "Percentage",
+        "Time",
+        "Warnings",
+        "Rank",
+        # "Correct Answers",
+        # "Wrong Answers"
+    ]
+
+    data = [columns]
+    for row in rows:
+        data.append([
+            row.get("student_id", ""),
+            row.get("student_name", ""),
+            # row.get("quiz_id", ""),
+            row.get("quiz_title", ""),
+            row.get("score", ""),
+            row.get("percentage", ""),
+            row.get("time_taken", ""),
+            row.get("warnings", ""),
+            row.get("rank", ""),
+            # row.get("correct_answers", ""),
+            # row.get("wrong_answers", "")
+        ])
+
+    table = Table(
+        data,
+        colWidths=[55, 90, 60, 35, 60, 30, 45, 45, 35, 50, 50],
+        repeatRows=1
+    )
+    style = TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.black),
+        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.2, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ])
+    table.setStyle(style)
+
+    story = [table]
+    doc.build(story)
+
+    buffer.seek(0)
+    return buffer
+
+def _create_certificate_pdf(student, quiz, submission):
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=50,
+        rightMargin=50,
+        topMargin=50,
+        bottomMargin=50
+    )
+
+    style_title = ParagraphStyle(
+        name="Title",
+        fontSize=28,
+        leading=32,
+        alignment=1,
+        spaceAfter=24,
+        textColor=colors.darkblue
+    )
+    style_subtitle = ParagraphStyle(
+        name="Subtitle",
+        fontSize=14,
+        leading=18,
+        alignment=1,
+        textColor=colors.black
+    )
+    style_body = ParagraphStyle(
+        name="Body",
+        fontSize=12,
+        leading=16,
+        alignment=1,
+        textColor=colors.black
+    )
+    style_details = ParagraphStyle(
+        name="Details",
+        fontSize=11,
+        leading=14,
+        alignment=1,
+        textColor=colors.black
+    )
+
+    percentage = submission.get("percentage", 0)
+    score = submission.get("score", 0)
+    time_taken = submission.get("time_taken", 0)
+    issued_on = datetime.utcnow().strftime("%B %d, %Y")
+
+    story = [
+        Paragraph("Certificate of Achievement", style_title),
+        Spacer(1, 12),
+        Paragraph(
+            "This is to certify that", style_subtitle
+        ),
+        Spacer(1, 12),
+        Paragraph(
+            f"<b>{student.get('name', 'Student')}</b>", style_title
+        ),
+        Spacer(1, 18),
+        Paragraph(
+            f"has successfully completed the quiz <b>{quiz.get('title', 'Quiz')}</b>.",
+            style_body
+        ),
+        Spacer(1, 18),
+        Paragraph(
+            "Details:", style_subtitle
+        ),
+        Spacer(1, 12),
+        Paragraph(
+            f"Score: <b>{score}</b> | Percentage: <b>{percentage}%</b> | Time Taken: <b>{time_taken} seconds</b>",
+            style_details
+        ),
+        Spacer(1, 24),
+        Paragraph(
+            f"Issued on {issued_on}", style_details
+        ),
+        Spacer(1, 40),
+        Paragraph(
+            "______________________________", style_body
+        ),
+        Paragraph(
+            "Authorized Signature", style_details
+        )
+    ]
+
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+@router.get("/")
+async def get_students():
+
+    students = []
+    student_ids = []
+
+    async for student in db.users.find(
+        {"role": "student"}
+    ):
+        student["_id"] = str(student["_id"])
+        students.append(student)
+        student_ids.append(student["student_id"])
+
+    # Single aggregation query to compute scores for all students at once
+    pipeline = [
+        {"$match": {"student_id": {"$in": student_ids}}},
+        {
+            "$group": {
+                "_id": "$student_id",
+                "total_score": {"$sum": "$score"},
+                "total_submissions": {"$sum": 1},
+            }
+        },
+    ]
+
+    scores_by_student = {}
+    async for result in db.submissions.aggregate(pipeline):
+        scores_by_student[result["_id"]] = result
+
+    for student in students:
+        stats = scores_by_student.get(student["student_id"])
+
+        if stats:
+            total_score = stats["total_score"]
+            total_submissions = stats["total_submissions"]
+            average_score = total_score / total_submissions if total_submissions > 0 else 0
+        else:
+            total_score = 0
+            total_submissions = 0
+            average_score = 0
+
+        student["total_score"] = total_score
+        student["average_score"] = round(average_score, 2)
+        student["total_submissions"] = total_submissions
+
+    return students
+@router.get("/{student_id}")
+async def get_student(student_id: str):
+
+    student = await db.users.find_one(
+        {"student_id": student_id}
+    )
+
+    if not student:
+        return {"message": "Student not found"}
+
+    student["_id"] = str(student["_id"])
+
+    submissions = []
+    total_score = 0
+    average_score = 0
+    
+    async for submission in db.submissions.find({"student_id": student_id}):
+        total_score += submission.get("score", 0)
+        submissions.append(submission)
+    
+    if len(submissions) > 0:
+        average_score = total_score / len(submissions)
+
+    student["total_score"] = total_score
+    student["average_score"] = round(average_score, 2)
+    student["total_submissions"] = len(submissions)
+
+    return student
+@router.get("/organization/{org_id}")
+async def get_org_students(org_id: str):
+
+    students = []
+
+    async for student in db.users.find(
+        {
+            "student_type": "organization",
+            "organization_id": org_id
+        }
+    ):
+        student["_id"] = str(student["_id"])
+        students.append(student)
+
+    return students
+@router.get("/year-group/{year_group}")
+async def get_students_by_year_group(
+    year_group: str
+):
+
+    students = []
+
+    async for student in db.users.find(
+        {
+            "role": "student",
+            "year_group": year_group
+        }
+    ):
+        student["_id"] = str(student["_id"])
+        students.append(student)
+
+    return students
+@router.put("/suspend/{student_id}")
+async def suspend_student(student_id: str):
+
+    await db.users.update_one(
+        {"student_id": student_id},
+        {
+            "$set": {
+                "status": "suspended"
+            }
+        }
+    )
+
+    return {
+        "message": "Student suspended"
+    }
+@router.put("/activate/{student_id}")
+async def activate_student(student_id: str):
+
+    await db.users.update_one(
+        {"student_id": student_id},
+        {
+            "$set": {
+                "status": "active"
+            }
+        }
+    )
+
+    return {
+        "message": "Student activated"
+    }
+@router.get("/dashboard/{student_id}")
+async def student_dashboard(student_id: str):
+
+    student = await db.users.find_one(
+        {"student_id": student_id}
+    )
+
+    quizzes = await db.quizzes.count_documents({})
+
+    submissions = await db.submissions.count_documents(
+        {"student_id": student_id}
+    )
+
+    return {
+        "student_name": student["name"],
+        "student_type": student["student_type"],
+        "quizzes_attempted": submissions,
+        "available_quizzes": quizzes,
+        "status": student["status"]
+    }
+@router.get("/results/{student_id}")
+async def student_results(student_id: str):
+
+    results = []
+
+    async for submission in db.submissions.find(
+        {"student_id": student_id}
+    ):
+        submission["_id"] = str(submission["_id"])
+        quiz = await db.quizzes.find_one({"_id": ObjectId(submission["quiz_id"])})
+        submission["quiz_title"] = quiz.get("title") if quiz else None
+        results.append(submission)
+
+    return results
+
+@router.get("/results/{student_id}/export")
+async def export_student_results(
+    student_id: str,
+    format: str = "csv"
+):
+    student = await db.users.find_one({"student_id": student_id})
+    if not student:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    rows = await _build_student_result_rows(student_id)
+    if not rows:
+        raise HTTPException(
+            status_code=404,
+            detail="No results found for this student"
+        )
+
+    filename = f"{student_id}_results.{format}"
+
+    if format == "csv":
+        payload = _create_csv(rows)
+        return StreamingResponse(
+            BytesIO(payload),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    if format == "excel":
+        payload = _create_excel(rows)
+        return StreamingResponse(
+            payload,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument"
+                ".spreadsheetml.sheet"
+            ),
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    if format == "pdf":
+        payload = _create_pdf(rows, title=f"Results for {student['name']}")
+        return StreamingResponse(
+            payload,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid export format. Use csv, excel, or pdf"
+    )
+
+@router.get("/{student_id}/certificate/{quiz_id}")
+async def generate_certificate(
+    student_id: str,
+    quiz_id: str
+):
+    student = await db.users.find_one({"student_id": student_id})
+    if not student:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Quiz ID format"
+        )
+
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(
+            status_code=404,
+            detail="Quiz not found"
+        )
+
+    submission = await db.submissions.find_one(
+        {
+            "student_id": student_id,
+            "quiz_id": quiz_id
+        }
+    )
+    if not submission:
+        raise HTTPException(
+            status_code=404,
+            detail="No submission found for this student and quiz"
+        )
+
+    payload = _create_certificate_pdf(student, quiz, submission)
+    filename = f"{student_id}_{quiz.get('title', 'certificate').replace(' ', '_')}_certificate.pdf"
+
+    return StreamingResponse(
+        payload,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition":
+            f"attachment; filename={filename}"
+        }
+    )
+
+@router.get("/quiz-results/{quiz_id}/export")
+async def export_quiz_results(
+    quiz_id: str,
+    format: str = "csv"
+):
+    rows = await _build_quiz_result_rows(quiz_id)
+    if not rows:
+        raise HTTPException(
+            status_code=404,
+            detail="No results found for this quiz"
+        )
+
+    filename = f"{quiz_id}_results.{format}"
+
+    if format == "csv":
+        payload = _create_csv(rows)
+        return StreamingResponse(
+            BytesIO(payload),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    if format == "excel":
+        payload = _create_excel(rows)
+        return StreamingResponse(
+            payload,
+            media_type=(
+                "application/vnd.openxmlformats-officedocument"
+                ".spreadsheetml.sheet"
+            ),
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    if format == "pdf":
+        payload = _create_pdf(rows, title=f"Quiz Results for {quiz_id}")
+        return StreamingResponse(
+            payload,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition":
+                f"attachment; filename={filename}"
+            }
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail="Invalid export format. Use csv, excel, or pdf"
+    )
+
+@router.get("/notifications/{student_id}")
+async def notifications(student_id: str):
+
+    notifications = []
+
+    async for item in db.notifications.find(
+        {"student_id": student_id}
+    ):
+        item["_id"] = str(item["_id"])
+        notifications.append(item)
+
+    return notifications
+@router.put("/{student_id}/year-group")
+async def update_year_group(
+    student_id: str,
+    year_group: str
+):
+
+    await db.users.update_one(
+        {"student_id": student_id},
+        {
+            "$set": {
+                "year_group": year_group
+            }
+        }
+    )
+
+    return {
+        "message": "Year group updated"
+    }
+@router.get("/{student_id}/dashboard")
+async def dashboard(student_id: str):
+
+    student = await db.users.find_one(
+        {"student_id": student_id}
+    )
+
+    if not student:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    available_quizzes = await db.quizzes.count_documents(
+        {
+            "assigned_year_groups":
+                student["year_group"]
+        }
+    )
+
+    attempted = await db.submissions.count_documents(
+        {
+            "student_id": student_id
+        }
+    )
+
+    return {
+        "student_name": student["name"],
+        "student_type": student["student_type"],
+        "year_group": student["year_group"],
+        "available_quizzes": available_quizzes,
+        "quizzes_attempted": attempted,
+        "status": student["status"]
+    }
+@router.get("/available-quizzes/{student_id}")
+async def available_quizzes(student_id: str):
+    student = await db.users.find_one(
+        {"student_id": student_id}
+    )
+    if not student:
+        return {"message": "Student not found"}
+
+    quizzes = []
+    async for quiz in db.quizzes.find(
+        {
+            "year_group": student["year_group"]
+        }
+    ):
+        quiz["_id"] = str(quiz["_id"])
+        quizzes.append(quiz)
+    return quizzes
+
+
+# ==================================================
+# ADD STUDENT
+# ==================================================
+
+@router.post("/add")
+async def add_student(user: UserCreate):
+    """
+    Add a new student to the system
+    """
+    
+    existing = await db.users.find_one(
+        {
+            "email": user.email
+        }
+    )
+
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Student already exists"
+        )
+
+    student_id = str(uuid4())
+    payload = {
+        "student_id": student_id,
+        "name": user.name,
+        "email": user.email,
+        "password": hash_password(user.password),
+        "role": "student",
+        "year_group": user.year_group,
+        "organization_id": user.organization_id,
+        "organization_name": user.organization_name,
+        "status": user.status,
+        "country": user.country,
+        "created_at": datetime.utcnow()
+    }
+
+    result = await db.users.insert_one(payload)
+
+    return {
+        "message": "Student added successfully",
+        "id": str(result.inserted_id),
+        "student_id": student_id,
+        "email": user.email,
+        "name": user.name
+    }
