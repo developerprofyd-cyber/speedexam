@@ -7,7 +7,6 @@ from app.models.quiz_attempt import StartAttempt, ProgressUpdate
 from app.services.scoring import calculate_score
 from app.services.ranking import generate_rankings
 
-
 router = APIRouter(
     prefix="/quiz-attempts",
     tags=["Quiz Attempts"]
@@ -139,15 +138,24 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
         attempt.get("answers", [])
     )
 
+    # Fetch student to denormalize ranking scope fields onto submission
+    student = await db.users.find_one({"student_id": attempt["student_id"]})
+
     submission_payload = {
         "quiz_id": attempt["quiz_id"],
         "student_id": attempt["student_id"],
+        "student_name": student.get("name") if student else None,
         "answers": attempt.get("answers", []),
         "time_taken": attempt.get("time_spent", 0),
         "warnings": attempt.get("warnings", 0),
         "score": result["score"],
         "percentage": result["percentage"],
-        "submitted_at": _now_utc()
+        "submitted_at": _now_utc(),
+        # Ranking scope fields — denormalized from student document
+        "country": student.get("country") if student else None,
+        "state": student.get("state") if student else None,
+        "year_group": student.get("year_group") if student else None,
+        "organization_id": student.get("organization_id") if student else None,
     }
 
     insert_result = await db.submissions.insert_one(submission_payload)
@@ -438,15 +446,24 @@ async def submit_attempt(attempt_id: str):
         attempt.get("answers", [])
     )
 
+    # Fetch student to denormalize ranking scope fields onto submission
+    student = await db.users.find_one({"student_id": attempt["student_id"]})
+
     submission_payload = {
         "quiz_id": attempt["quiz_id"],
         "student_id": attempt["student_id"],
+        "student_name": student.get("name") if student else None,
         "answers": attempt.get("answers", []),
         "time_taken": attempt.get("time_spent", 0),
         "warnings": attempt.get("warnings", 0),
         "score": result["score"],
         "percentage": result["percentage"],
-        "submitted_at": _now_utc()
+        "submitted_at": _now_utc(),
+        # Ranking scope fields — denormalized from student document
+        "country": student.get("country") if student else None,
+        "state": student.get("state") if student else None,
+        "year_group": student.get("year_group") if student else None,
+        "organization_id": student.get("organization_id") if student else None,
     }
 
     insert_result = await db.submissions.insert_one(submission_payload)

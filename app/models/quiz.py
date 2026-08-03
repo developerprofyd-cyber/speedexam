@@ -73,21 +73,19 @@ class QuizSettings(BaseModel):
 
 
 # ─── Quiz Create ───────────────────────────────────────────────────────────────
-
 class QuizCreate(BaseModel):
     # Core info
     title: str
     description: Optional[str] = None
 
     # Access control
-    year_group: Optional[str] = None            # e.g. "Year 5–6", "All Levels"
     access_type: str = "Student Login Portal"   # "Student Login Portal" | "Direct Link" | "Both"
     access_opens: Optional[str] = None          # ISO datetime string e.g. "2025-06-01T09:00"
     access_closes: Optional[str] = None         # ISO datetime string
 
     # Timer
     timer_mode: TimerMode = "overall"
-    timer_value: Optional[str] = None           # minutes (overall) or seconds (per-question), as string
+    timer_value: Optional[str] = None           
 
     # Questions
     questions: List[QuestionCreate]

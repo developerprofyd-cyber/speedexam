@@ -1,0 +1,400 @@
+# app/routes/payments.py
+"""
+Payment routes for QuestX.
+
+Endpoints
+─────────
+GET  /payments/pricing            → Public pricing table (no auth)
+POST /payments/checkout           → Create a Stripe Checkout session (JWT required)
+GET  /payments/status             → Payment/subscription status for current user (JWT)
+
+Who can pay
+───────────
+Both solo students (role=student) and organizations (role=organization).
+Country is read from the payer's database profile; the frontend may also
+pass an explicit `country` field in the checkout request body.
+
+What payment unlocks
+─────────────────────
+A one-time annual subscription. On successful payment the payer document
+receives  subscription_status: "active".
+"""
+
+from datetime import datetime
+
+import stripe as stripe_lib
+from bson import ObjectId
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+
+from app.core.config import settings
+from app.core.security import _decode_token
+from app.database.mongodb import db
+from app.models.payment import CreateCheckoutRequest
+from app.services.stripe_service import (
+    all_pricing,
+    create_checkout_session,
+    get_price_for_country,
+    verify_webhook,
+)
+
+router = APIRouter(prefix="/payments", tags=["Payments"])
+
+bearer_scheme = HTTPBearer()
+
+
+# ── Private helpers ───────────────────────────────────────────────────────────
+
+async def _get_current_payer(
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> dict:
+    """
+    Decode the JWT and return a unified payer dict regardless of role.
+    Accepts role = student | organization.
+    """
+    payload = _decode_token(credentials)
+    role = payload.get("role")
+
+    if role == "student":
+        user_id = payload.get("user_id")
+        if not user_id or not ObjectId.is_valid(user_id):
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+        doc = await db.users.find_one({"_id": ObjectId(user_id), "role": "student"})
+        if not doc:
+            raise HTTPException(status_code=404, detail="Student not found")
+        return {
+            "payer_type": "student",
+            "payer_id": str(doc["_id"]),
+            "email": doc.get("email"),
+            "country": doc.get("country"),
+        }
+
+    if role == "organization":
+        org_id = payload.get("organization_id")
+        if not org_id or not ObjectId.is_valid(org_id):
+            raise HTTPException(status_code=401, detail="Invalid token payload")
+        doc = await db.organizations.find_one({"_id": ObjectId(org_id)})
+        if not doc:
+            raise HTTPException(status_code=404, detail="Organization not found")
+        return {
+            "payer_type": "organization",
+            "payer_id": str(doc["_id"]),
+            "email": doc.get("contact_email"),
+            "country": doc.get("country"),
+        }
+
+    raise HTTPException(
+        status_code=403,
+        detail="Access denied: student or organization account required",
+    )
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────
+
+async def _mark_payment_paid(
+    payment: dict,
+    *,
+    payer_type: str,
+    payer_id: str,
+    amount_total: int | None = None,
+    currency: str | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Persist a successful Stripe payment and activate the payer subscription."""
+    now = now or datetime.utcnow()
+    amount_total = amount_total or payment.get("amount_cents")
+    currency = (currency or payment.get("currency") or "usd").upper()
+
+    await db.payments.update_one(
+        {"stripe_session_id": payment["stripe_session_id"]},
+        {"$set": {
+            "status": "paid",
+            "paid_at": now,
+            "amount_total": amount_total / 100 if amount_total is not None else payment.get("amount"),
+            "currency": currency,
+        }},
+    )
+
+    subscription_update = {
+        "subscription_status": "active",
+        "subscription_activated_at": now,
+        "subscription_country": payment["country"],
+        "subscription_currency": currency,
+        "subscription_amount": amount_total / 100 if amount_total is not None else payment.get("amount"),
+    }
+
+    if payer_type == "student":
+        await db.users.update_one(
+            {"_id": ObjectId(payer_id), "role": "student"},
+            {"$set": subscription_update},
+        )
+    else:
+        await db.organizations.update_one(
+            {"_id": ObjectId(payer_id)},
+            {"$set": subscription_update},
+        )
+
+    return {"status": "paid", "subscription_status": "active"}
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+
+# 1. Public pricing table
+# ─────────────────────────────────────────────────────────────────────────────
+@router.get("/pricing", summary="Get pricing per country")
+async def get_pricing():
+    """
+    Returns the full country-based pricing table.
+    No authentication required — call this from the registration/pricing page.
+    """
+    return {"pricing": all_pricing()}
+
+
+# 2. Create Stripe Checkout Session
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post("/checkout", summary="Create a Stripe Checkout session")
+async def create_checkout(
+    body: CreateCheckoutRequest,
+    payer: dict = Depends(_get_current_payer),
+):
+    """
+    Creates a Stripe Checkout session for the authenticated student or organization.
+
+    - Country is taken from the payer's profile.
+    - Optionally, the frontend can pass `country` in the request body to override.
+    - Returns `{ checkout_url }` — redirect the user to this URL.
+    """
+    # Resolve country: body override → profile → error
+    country = body.country or payer.get("country")
+    if not country:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Country not found on your profile. "
+                "Please provide 'country' in the request body."
+            ),
+        )
+
+    # Validate country is in the pricing table
+    try:
+        amount_cents, currency, _ = get_price_for_country(country)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Prevent duplicate active subscriptions
+    payer_type = payer["payer_type"]
+    payer_id = payer["payer_id"]
+
+    existing_paid = await db.payments.find_one({
+        "payer_id": payer_id,
+        "payer_type": payer_type,
+        "status": "paid",
+    })
+    if existing_paid:
+        raise HTTPException(
+            status_code=409,
+            detail="A paid subscription already exists for this account.",
+        )
+
+    # Create Stripe session
+    try:
+        session = create_checkout_session(
+            payer_type=payer_type,
+            payer_id=payer_id,
+            country=country,
+            payer_email=payer["email"],
+            frontend_url=settings.FRONTEND_URL,
+        )
+    except stripe_lib.error.StripeError as exc:
+        raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
+
+    # Persist a pending payment record
+    await db.payments.insert_one({
+        "payer_type": payer_type,
+        "payer_id": payer_id,
+        "email": payer["email"],
+        "country": country,
+        "currency": currency,
+        "amount": amount_cents / 100,
+        "amount_cents": amount_cents,
+        "stripe_session_id": session.id,
+        "status": "pending",
+        "created_at": datetime.utcnow(),
+    })
+
+    return {
+        "checkout_url": session.url,
+        "session_id": session.id,
+        "amount": amount_cents / 100,
+        "currency": currency.upper(),
+        "country": country,
+    }
+
+
+# 3. Verify a Checkout session (replaces the webhook confirmation step)
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post("/verify/{session_id}", summary="Verify a Stripe Checkout session")
+async def verify_checkout(
+    session_id: str,
+    payer: dict = Depends(_get_current_payer),
+):
+    """
+    Call this from your frontend's success-redirect page (e.g. after Stripe
+    sends the user back to /payment/success?session_id=...).
+
+    Looks up the session directly with Stripe (no webhook needed), and if it's
+    actually paid, marks the payment record as paid and activates the payer's
+    subscription. Safe to call multiple times — it's a no-op if already paid.
+    """
+    payer_type = payer["payer_type"]
+    payer_id = payer["payer_id"]
+
+    payment = await db.payments.find_one({"stripe_session_id": session_id})
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment record not found")
+
+    # Make sure the caller actually owns this payment
+    if payment["payer_id"] != payer_id or payment["payer_type"] != payer_type:
+        raise HTTPException(status_code=403, detail="This payment does not belong to you")
+
+    if payment["status"] == "paid":
+        return {"status": "paid", "subscription_status": "active", "already_confirmed": True}
+
+    try:
+        session = stripe_lib.checkout.Session.retrieve(session_id)
+    except stripe_lib.error.StripeError as exc:
+        raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
+
+    if session.payment_status != "paid":
+        return {"status": session.payment_status, "subscription_status": "inactive"}
+
+    now = datetime.utcnow()
+    amount_total = session.amount_total or payment["amount_cents"]
+    currency = (session.currency or payment["currency"]).upper()
+
+    return await _mark_payment_paid(
+        payment,
+        payer_type=payer_type,
+        payer_id=payer_id,
+        amount_total=amount_total,
+        currency=currency,
+        now=now,
+    )
+
+
+# 4. Stripe webhook endpoint
+# ─────────────────────────────────────────────────────────────────────────────
+@router.post("/webhook", summary="Handle Stripe checkout completion", include_in_schema=False)
+async def stripe_webhook(
+    request: Request,
+    stripe_signature: str = Header(..., alias="stripe-signature"),
+):
+    """
+    Receive Stripe webhook events and mark payments as paid when checkout
+    completes successfully.
+    """
+    payload = await request.body()
+
+    try:
+        event = verify_webhook(payload, stripe_signature)
+    except stripe_lib.error.SignatureVerificationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid Stripe signature: {exc}")
+
+    if event.type not in {
+        "checkout.session.completed",
+        "checkout.session.async_payment_succeeded",
+    }:
+        return {"received": True, "ignored": event.type}
+
+    session = event.data.object
+    session_id = getattr(session, "id", None)
+    if not session_id:
+        raise HTTPException(status_code=400, detail="Missing Stripe session id")
+
+    payment = await db.payments.find_one({"stripe_session_id": session_id})
+    if not payment:
+        return {"received": True, "status": "ignored"}
+
+    if payment.get("status") == "paid":
+        return {"received": True, "status": "already_paid"}
+
+    amount_total = getattr(session, "amount_total", None) or payment.get("amount_cents")
+    currency = getattr(session, "currency", None) or payment.get("currency")
+
+    await _mark_payment_paid(
+        payment,
+        payer_type=payment.get("payer_type"),
+        payer_id=payment.get("payer_id"),
+        amount_total=amount_total,
+        currency=currency,
+    )
+
+    return {"received": True, "status": "paid"}
+
+
+# 5. Payment / Subscription Status
+# ─────────────────────────────────────────────────────────────────────────────
+@router.get("/status", summary="Get payment status for the authenticated payer")
+async def payment_status(payer: dict = Depends(_get_current_payer)):
+    """
+    Returns the subscription status and last successful payment details for
+    the authenticated student or organization.
+    """
+    payer_type = payer["payer_type"]
+    payer_id = payer["payer_id"]
+
+    pending_payment = await db.payments.find_one(
+        {"payer_id": payer_id, "payer_type": payer_type, "status": "pending"},
+        sort=[("created_at", -1)],
+    )
+
+    if pending_payment and pending_payment.get("stripe_session_id"):
+        try:
+            session = stripe_lib.checkout.Session.retrieve(pending_payment["stripe_session_id"])
+        except stripe_lib.error.StripeError:
+            session = None
+
+        if session and session.payment_status == "paid":
+            await _mark_payment_paid(
+                pending_payment,
+                payer_type=payer_type,
+                payer_id=payer_id,
+                amount_total=session.amount_total or pending_payment.get("amount_cents"),
+                currency=(session.currency or pending_payment.get("currency") or "usd").upper(),
+            )
+
+    # Fetch the most recent paid record
+    last_payment = await db.payments.find_one(
+        {"payer_id": payer_id, "payer_type": payer_type, "status": "paid"},
+        sort=[("paid_at", -1)],
+    )
+
+    # Read subscription_status from the source document
+    if payer_type == "student":
+        doc = await db.users.find_one({"_id": ObjectId(payer_id)})
+    else:
+        doc = await db.organizations.find_one({"_id": ObjectId(payer_id)})
+
+    subscription_status = (doc or {}).get("subscription_status", "inactive")
+
+    response: dict = {
+        "payer_type": payer_type,
+        "payer_id": payer_id,
+        "subscription_status": subscription_status,
+    }
+
+    if last_payment:
+        response.update({
+            "last_payment_amount": last_payment.get("amount_total")
+                or last_payment.get("amount"),
+            "last_payment_currency": last_payment.get("currency"),
+            "last_payment_date": (
+                last_payment["paid_at"].isoformat()
+                if last_payment.get("paid_at")
+                else None
+            ),
+            "stripe_session_id": last_payment.get("stripe_session_id"),
+        })
+
+    return response

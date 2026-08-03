@@ -41,6 +41,8 @@ class SubmissionCreate(BaseModel):
     answers: List[Answer]
 
     time_taken: int
+    
+    assignment_id: Optional[str] = None
 
     warnings: int = 0
 

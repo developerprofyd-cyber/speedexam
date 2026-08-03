@@ -48,15 +48,24 @@ async def submit_quiz(submission: SubmissionCreate):
         answers
     )
 
+    # Fetch student to denormalize ranking scope fields onto submission
+    student = await db.users.find_one({"student_id": submission.student_id})
+
     payload = {
         "quiz_id": submission.quiz_id,
         "student_id": submission.student_id,
+        "student_name": student.get("name") if student else None,
         "answers": answers,
         "time_taken": submission.time_taken,
         "warnings": submission.warnings,
         "score": result["score"],
         "percentage": result["percentage"],
-        "submitted_at": datetime.utcnow()
+        "submitted_at": datetime.utcnow(),
+        # Ranking scope fields — denormalized from student document
+        "country": student.get("country") if student else None,
+        "state": student.get("state") if student else None,
+        "year_group": student.get("year_group") if student else None,
+        "organization_id": student.get("organization_id") if student else None,
     }
 
     insert_result = await db.submissions.insert_one(payload)

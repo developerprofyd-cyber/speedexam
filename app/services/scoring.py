@@ -18,18 +18,24 @@ def is_correct_answer(answer: dict, question: dict):
             question.get("correct_answer", "")
         ]
 
-        normalized_selected = _normalize_fill_blank_answer(
-            selected,
-            case_sensitive
-        )
+        normalized_selected = _normalize_fill_blank_answer(selected, case_sensitive)
 
         return normalized_selected in {
             _normalize_fill_blank_answer(item, case_sensitive)
             for item in accepted_answers
         }
 
-    return selected == question.get("correct_answer")
+    # mcq: correct_answer is an index ("0"-"3"); selected_option may be
+    # either that same index OR the literal option text depending on frontend.
+    # Accept both so we're resilient either way.
+    correct_index = question.get("correct_answer", "")
+    options = question.get("options") or []
 
+    correct_value = None
+    if correct_index.isdigit() and int(correct_index) < len(options):
+        correct_value = options[int(correct_index)]
+
+    return selected == correct_index or (correct_value is not None and selected == correct_value)
 async def calculate_score(
     quiz_id: str,
     answers: list

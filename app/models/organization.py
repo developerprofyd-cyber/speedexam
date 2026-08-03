@@ -11,7 +11,13 @@ class OrganizationRegister(BaseModel):
 class OrganizationLogin(BaseModel):
     contact_email: EmailStr
     password: str
+class OrganizationForgotPasswordRequest(BaseModel):
+    contact_email: EmailStr
 
+class OrganizationResetPasswordRequest(BaseModel):
+    contact_email: EmailStr
+    otp: str
+    new_password: str
 
 class OrganizationOTPVerify(BaseModel):
     contact_email: EmailStr

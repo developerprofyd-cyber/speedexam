@@ -11,6 +11,7 @@ import csv
 import io
 from pydantic import EmailStr
 from app.core.email import send_otp_email 
+from app.core.schooling import normalize_country, normalize_school_level, schooling_options
 from app.models.user import (
     UserCreate,
     UserLogin,
@@ -18,13 +19,17 @@ from app.models.user import (
     AdminLogin,
     BulkStudentEntry,
     OTPVerify,
-    OTPResend
+    OTPResend,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
 )
 from app.models.organization import (
     OrganizationRegister,
     OrganizationLogin,
     OrganizationOTPVerify,
-    OrganizationOTPResend
+    OrganizationOTPResend,
+    OrganizationForgotPasswordRequest,
+    OrganizationResetPasswordRequest,
 )
 
 from app.core.security import (
@@ -37,6 +42,13 @@ router = APIRouter(
     prefix="/auth",
     tags=["Authentication"]
 )
+
+
+@router.get("/schooling-options")
+async def get_schooling_options():
+    return {
+        "regions": schooling_options()
+    }
 
 # ==================================================
 # ADMIN REGISTER
@@ -137,7 +149,9 @@ async def register_student(user: UserCreate):
 
     payload = {
         "student_id": student_id,
-        "name": user.name,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "name": f"{user.first_name} {user.last_name}".strip(),
         "email": user.email,
         "password": hash_password(user.password),
 
@@ -148,6 +162,10 @@ async def register_student(user: UserCreate):
 
         # Year 1, Year 2, Year 3 ...
         "year_group": user.year_group,
+
+        # location fields
+        "country": user.country,
+        "state": user.state,
 
         # organization fields
         "organization_id": user.organization_id,
@@ -163,7 +181,7 @@ async def register_student(user: UserCreate):
     result = await db.users.insert_one(payload)
 
     try:
-        await asyncio.to_thread(send_otp_email, user.email, otp, user.name)
+        await asyncio.to_thread(send_otp_email, user.email, otp, f"{user.first_name} {user.last_name}".strip())
     except Exception as e:
         # Registration still succeeds — student can hit resend-otp
         print(f"[EMAIL ERROR] {user.email}: {e}")
@@ -229,20 +247,17 @@ async def student_login(user: UserLogin):
         "student": {
             "id": str(db_user["_id"]),
             "student_id": db_user["student_id"],
-            "name": db_user["name"],
+            "first_name": db_user.get("first_name"),
+            "last_name": db_user.get("last_name"),
+            "name": db_user.get("name"),
             "email": db_user["email"],
             "student_type": db_user["student_type"],
             "year_group": db_user["year_group"],
-            "organization_id": db_user.get(
-                "organization_id"
-            ),
-            "organization_name": db_user.get(
-                "organization_name"
-            ),
-            "status": db_user.get(
-                "status",
-                "active"
-            )
+            "country": db_user.get("country"),
+            "state": db_user.get("state"),
+            "organization_id": db_user.get("organization_id"),
+            "organization_name": db_user.get("organization_name"),
+            "status": db_user.get("status", "active")
         }
     }
 @router.post("/student/register/organization/upload")
@@ -250,6 +265,10 @@ async def register_organization_students_csv(
     organization_id: Optional[str] = Form(None),
     organization_email: Optional[EmailStr] = Form(None),
     organization_name: Optional[str] = Form(None),
+    # Location context — same for all students in this upload batch
+    country: Optional[str] = Form(None),
+    state: Optional[str] = Form(None),
+    city: Optional[str] = Form(None),
     file: UploadFile = File(...),
 ):
     if not file.filename.endswith(".csv"):
@@ -264,12 +283,25 @@ async def register_organization_students_csv(
 
     reader = csv.DictReader(io.StringIO(decoded))
 
-    required_cols = {"name", "email", "password", "year_group"}
+    required_cols = {"first_name", "last_name", "email", "password", "year_group"}
     if not required_cols.issubset(set(reader.fieldnames or [])):
         missing = required_cols - set(reader.fieldnames or [])
         raise HTTPException(
             status_code=400,
             detail=f"CSV missing required columns: {', '.join(missing)}"
+        )
+
+    # Detect which optional columns are present in this CSV
+    fieldnames = set(reader.fieldnames or [])
+    has_phone = "phone" in fieldnames
+    has_country = "country" in fieldnames
+    has_state = "state" in fieldnames
+
+    batch_country = normalize_country(country) if country else None
+    if country and not batch_country:
+        raise HTTPException(
+            status_code=400,
+            detail="Country must be one of: USA, UK, Ireland, Australia, Canada, New Zealand"
         )
 
     students = []
@@ -278,10 +310,14 @@ async def register_organization_students_csv(
     for i, row in enumerate(reader, start=2):
         try:
             student = BulkStudentEntry(
-                name=row["name"].strip(),
+                first_name=row["first_name"].strip(),
+                last_name=row["last_name"].strip(),
                 email=row["email"].strip(),
                 password=row["password"].strip(),
                 year_group=row["year_group"].strip(),
+                phone=row["phone"].strip() if has_phone and row.get("phone", "").strip() else None,
+                country=row["country"].strip() if has_country and row.get("country", "").strip() else None,
+                state=row["state"].strip() if has_state and row.get("state", "").strip() else None,
             )
             students.append(student)
         except Exception as e:
@@ -337,18 +373,33 @@ async def register_organization_students_csv(
 
         seen_emails.add(student.email)
         student_id = str(uuid4())
+        student_country = student.country or batch_country
+
+        try:
+            year_group = normalize_school_level(student_country, student.year_group)
+        except ValueError as e:
+            row_errors.append({"email": student.email, "error": str(e)})
+            continue
 
         to_insert.append({
             "student_id": student_id,
-            "name": student.name,
+            "first_name": student.first_name,
+            "last_name": student.last_name,
+            "name": student.full_name,
             "email": student.email,
             "password": hash_password(student.password),
             "role": "student",
             "student_type": "organization",
-            "year_group": student.year_group,
+            "year_group": year_group,
             "organization_id": str(organization_doc.get("_id")),
             "organization_email": organization_doc.get("contact_email"),
             "organization_name": organization_doc.get("name"),
+            # Location — per-row CSV value takes priority, falls back to form field
+            "country": student_country,
+            "state": student.state or (state.strip() if state else None),
+            "city": city.strip() if city else None,
+            # Per-student optional fields — from CSV columns if present
+            "phone": student.phone,
             "status": "active",
             "is_verified": True,
             "created_at": datetime.utcnow()
@@ -636,44 +687,189 @@ async def organization_resend_otp(payload: OrganizationOTPResend):
         "otp": new_otp  # For testing/development ease
     }
 
+@router.post("/student/forgot-password")
+async def student_forgot_password(payload: ForgotPasswordRequest):
+    user = await db.users.find_one({"email": payload.email, "role": "student"})
 
-# ==================================================
-# ORGANIZATION LOGIN
-# ==================================================
+    # Don't leak whether the email exists
+    if not user:
+        return {"message": "If an account with that email exists, an OTP has been sent."}
 
-@router.post("/organization/login")
-async def organization_login(credentials: OrganizationLogin):
-    org = await db.organizations.find_one({"contact_email": credentials.contact_email})
+    otp = f"{random.randint(1000, 9999)}"
+    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
 
-    if not org:
-        raise HTTPException(status_code=401, detail="Invalid credentials")
+    await db.users.update_one(
+        {"_id": user["_id"]},
+        {
+            "$set": {
+                "reset_otp": otp,
+                "reset_otp_expiry": otp_expiry
+            }
+        }
+    )
 
-    stored_password = org.get("password")
-    if not stored_password or not verify_password(credentials.password, stored_password):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    if not org.get("is_verified"):
-        raise HTTPException(
-            status_code=401,
-            detail="Organization email not verified. Please verify with OTP first."
+    try:
+        await asyncio.to_thread(
+            send_otp_email,
+            user["email"],
+            otp,
+            user.get("name", "Student")
         )
-
-    token = create_access_token({
-        "organization_id": str(org["_id"]),
-        "role": "organization",
-        "organization_name": org.get("name"),
-        "organization_email": org.get("contact_email"),
-        "code": org.get("code")
-    })
+    except Exception as e:
+        print(f"[EMAIL ERROR] {user['email']}: {e}")
 
     return {
-        "access_token": token,
-        "token_type": "bearer",
-        "organization": {
-            "id": str(org["_id"]),
-            "name": org["name"],
-            "contact_email": org["contact_email"],
-            "code": org.get("code"),
-            "is_verified": org.get("is_verified")
-        }
+        "message": "If an account with that email exists, an OTP has been sent.",
+        # "otp": otp  # ← remove in production
     }
+
+
+# ==================================================
+# STUDENT RESET PASSWORD
+# ==================================================
+
+@router.post("/student/reset-password")
+async def student_reset_password(payload: ResetPasswordRequest):
+    user = await db.users.find_one({"email": payload.email, "role": "student"})
+    if not user:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    db_otp = user.get("reset_otp")
+    db_expiry = user.get("reset_otp_expiry")
+
+    if not db_otp or not db_expiry:
+        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
+
+    if datetime.utcnow() > db_expiry:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    if db_otp != payload.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    await db.users.update_one(
+        {"_id": user["_id"]},
+        {
+            "$set": {
+                "password": hash_password(payload.new_password)
+            },
+            "$unset": {
+                "reset_otp": "",
+                "reset_otp_expiry": ""
+            }
+        }
+    )
+
+    return {"message": "Password reset successfully. You can now login with your new password."}
+@router.post("/organization/forgot-password")
+async def organization_forgot_password(payload: OrganizationForgotPasswordRequest):
+    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+
+    if not org:
+        return {"message": "If an organization with that email exists, an OTP has been sent."}
+
+    otp = f"{random.randint(1000, 9999)}"
+    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
+
+    await db.organizations.update_one(
+        {"_id": org["_id"]},
+        {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
+    )
+
+    try:
+        await asyncio.to_thread(
+            send_otp_email, org["contact_email"], otp, org.get("name", "Organization")
+        )
+    except Exception as e:
+        print(f"[EMAIL ERROR] {org['contact_email']}: {e}")
+
+    return {"message": "If an organization with that email exists, an OTP has been sent."}
+
+
+# ==================================================
+# ORGANIZATION RESET PASSWORD
+# ==================================================
+
+@router.post("/organization/reset-password")
+async def organization_reset_password(payload: OrganizationResetPasswordRequest):
+    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    db_otp = org.get("reset_otp")
+    db_expiry = org.get("reset_otp_expiry")
+
+    if not db_otp or not db_expiry:
+        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
+
+    if datetime.utcnow() > db_expiry:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    if db_otp != payload.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    await db.organizations.update_one(
+        {"_id": org["_id"]},
+        {
+            "$set": {"password": hash_password(payload.new_password)},
+            "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
+        }
+    )
+
+    return {"message": "Password reset successfully. You can now login with your new password."}
+@router.post("/admin/forgot-password")
+async def admin_forgot_password(payload: ForgotPasswordRequest):
+    admin = await db.users.find_one({"email": payload.email, "role": "admin"})
+
+    if not admin:
+        return {"message": "If an account with that email exists, an OTP has been sent."}
+
+    otp = f"{random.randint(1000, 9999)}"
+    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
+
+    await db.users.update_one(
+        {"_id": admin["_id"]},
+        {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
+    )
+
+    try:
+        await asyncio.to_thread(
+            send_otp_email, admin["email"], otp, admin.get("name", "Admin")
+        )
+    except Exception as e:
+        print(f"[EMAIL ERROR] {admin['email']}: {e}")
+
+    return {"message": "If an account with that email exists, an OTP has been sent."}
+
+
+# ==================================================
+# ADMIN RESET PASSWORD
+# ==================================================
+
+@router.post("/admin/reset-password")
+async def admin_reset_password(payload: ResetPasswordRequest):
+    admin = await db.users.find_one({"email": payload.email, "role": "admin"})
+    if not admin:
+        raise HTTPException(status_code=404, detail="Admin not found")
+
+    db_otp = admin.get("reset_otp")
+    db_expiry = admin.get("reset_otp_expiry")
+
+    if not db_otp or not db_expiry:
+        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
+
+    if datetime.utcnow() > db_expiry:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+
+    if db_otp != payload.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    await db.users.update_one(
+        {"_id": admin["_id"]},
+        {
+            "$set": {"password": hash_password(payload.new_password)},
+            "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
+        }
+    )
+
+    return {"message": "Password reset successfully. You can now login with your new password."}
+

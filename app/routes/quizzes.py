@@ -1,27 +1,118 @@
+import base64
+import mimetypes
+import os
+from pathlib import Path
+from uuid import uuid4
+
 from bson import ObjectId
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+
+from app.core.storage import upload_file_to_storage
 from app.database.mongodb import db
-from app.models.quiz import QuizCreate,CreateQuizResponse
+from app.models.quiz import QuizCreate, CreateQuizResponse
+from app.models.quiz_assignment import QuizAssignmentCreate
 
 router = APIRouter(
     prefix="/quizzes",
     tags=["Quizzes"]
 )
 
-from uuid import uuid4
+def _process_question_images(quiz_data: dict) -> None:
+    for question in quiz_data.get("questions", []):
+        if not question.get("id"):
+            question["id"] = str(uuid4())
+
+        image_url = question.get("image_url")
+        if not image_url or not isinstance(image_url, str):
+            continue
+
+        image_url = image_url.strip()
+        if not image_url:
+            continue
+
+        if image_url.startswith(("http://", "https://", "blob:")):
+            continue
+
+        if image_url.startswith("data:"):
+            try:
+                header, data = image_url.split(",", 1)
+                content_type = header.split(":", 1)[1].split(";", 1)[0]
+                file_bytes = base64.b64decode(data)
+                ext = content_type.split("/")[-1]
+                question["image_url"] = upload_file_to_storage(
+                    file_bytes,
+                    f"question-{uuid4().hex}.{ext}",
+                    content_type,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
+            continue
+
+        if image_url.startswith("base64,"):
+            try:
+                header, data = image_url.split(",", 1)
+                content_type = "image/jpeg"
+                if header.startswith("data:"):
+                    content_type = header.split(":", 1)[1].split(";", 1)[0]
+                file_bytes = base64.b64decode(data)
+                ext = content_type.split("/")[-1]
+                question["image_url"] = upload_file_to_storage(
+                    file_bytes,
+                    f"question-{uuid4().hex}.{ext}",
+                    content_type,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
+            continue
+
+        candidate_paths = [image_url, str(Path(image_url).name)]
+        for candidate_path in candidate_paths:
+            if os.path.isfile(candidate_path):
+                guessed_type, _ = mimetypes.guess_type(candidate_path)
+                content_type = guessed_type or "application/octet-stream"
+                if not content_type.startswith("image/"):
+                    content_type = "application/octet-stream"
+
+                with open(candidate_path, "rb") as image_file:
+                    file_bytes = image_file.read()
+
+                question["image_url"] = upload_file_to_storage(
+                    file_bytes,
+                    os.path.basename(candidate_path),
+                    content_type,
+                )
+                break
+        else:
+            continue
+
+
+@router.post("/upload-image")
+async def upload_quiz_image(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Image filename is required")
+
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Only image files are supported")
+
+    try:
+        image_bytes = await file.read()
+        image_url = upload_file_to_storage(image_bytes, file.filename, file.content_type)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {
+        "message": "Image uploaded successfully",
+        "image_url": image_url
+    }
+
 
 @router.post("/create")
 async def create_quiz(quiz: QuizCreate):
-
     quiz_data = quiz.model_dump()
+    _process_question_images(quiz_data)
 
-    for question in quiz_data["questions"]:
-        question["id"] = str(uuid4())
-
-    result = await db.quizzes.insert_one(
-        quiz_data
-    )
+    result = await db.quizzes.insert_one(quiz_data)
 
     return {
         "message": "Quiz Created",
@@ -97,18 +188,74 @@ async def get_quiz(
                 status_code=403,
                 detail="Access restricted: This quiz requires logging in through the Student Login Portal."
             )
+            
+        # Check assignment access
+        if student_id:
+            student = await db.users.find_one({"student_id": student_id})
+            if not student:
+                raise HTTPException(status_code=404, detail="Student not found")
+                
+            year_group = student.get("year_group")
+            org_id = student.get("organization_id")
+            user_id = str(student.get("_id"))
+            
+            has_access = False
+            async for assignment in db.quiz_assignments.find({"quiz_id": quiz_id}):
+                t_type = assignment.get("target_type")
+                t_ids = assignment.get("target_ids", [])
+                
+                if t_type == "everyone":
+                    has_access = True
+                    break
+                elif t_type == "individual" and (student_id in t_ids or user_id in t_ids):
+                    has_access = True
+                    break
+                elif t_type == "year_group" and year_group in t_ids:
+                    has_access = True
+                    break
+                elif t_type == "organization" and org_id and org_id in t_ids:
+                    has_access = True
+                    break
+                    
+            if not has_access:
+                raise HTTPException(status_code=403, detail="Access restricted: You are not assigned to this quiz.")
 
     return quiz
+
+@router.post("/{quiz_id}/assign")
+async def assign_quiz(
+    quiz_id: str,
+    assignment: QuizAssignmentCreate
+):
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+        
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+        
+    assignment_data = assignment.model_dump()
+    assignment_data["quiz_id"] = quiz_id
+    assignment_data["assigned_at"] = datetime.utcnow().isoformat()
+    
+    result = await db.quiz_assignments.insert_one(assignment_data)
+    
+    return {
+        "message": "Quiz assigned successfully",
+        "assignment_id": str(result.inserted_id)
+    }
 @router.put("/{quiz_id}")
 async def update_quiz(
     quiz_id: str,
     quiz: QuizCreate
 ):
+    quiz_data = quiz.model_dump()
+    _process_question_images(quiz_data)
 
     await db.quizzes.update_one(
         {"_id": ObjectId(quiz_id)},
         {
-            "$set": quiz.dict()
+            "$set": quiz_data
         }
     )
 

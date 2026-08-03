@@ -12,3 +12,5 @@ email-validator
 python-dotenv
 reportlab
 openpyxl
+stripe
+boto3

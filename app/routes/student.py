@@ -8,6 +8,7 @@ from io import BytesIO, StringIO
 import csv
 from app.models.user import UserCreate
 from app.core.security import hash_password
+from app.core.schooling import normalize_school_level, schooling_options
 from app.services.scoring import is_correct_answer
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
@@ -19,6 +20,13 @@ router = APIRouter(
     prefix="/students",
     tags=["Students"]
 )
+
+
+@router.get("/schooling-options")
+async def get_schooling_options():
+    return {
+        "regions": schooling_options()
+    }
 
 
 def _count_correct_wrong(answers, questions):
@@ -246,6 +254,7 @@ def _create_pdf(rows, title="Student Results"):
     buffer.seek(0)
     return buffer
 
+
 def _create_certificate_pdf(student, quiz, submission):
     buffer = BytesIO()
     doc = SimpleDocTemplate(
@@ -332,6 +341,12 @@ def _create_certificate_pdf(student, quiz, submission):
     doc.build(story)
     buffer.seek(0)
     return buffer
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ROUTES
+# ──────────────────────────────────────────────────────────────────────────────
+
 @router.get("/")
 async def get_students():
 
@@ -378,6 +393,8 @@ async def get_students():
         student["total_submissions"] = total_submissions
 
     return students
+
+
 @router.get("/{student_id}")
 async def get_student(student_id: str):
 
@@ -393,11 +410,11 @@ async def get_student(student_id: str):
     submissions = []
     total_score = 0
     average_score = 0
-    
+
     async for submission in db.submissions.find({"student_id": student_id}):
         total_score += submission.get("score", 0)
         submissions.append(submission)
-    
+
     if len(submissions) > 0:
         average_score = total_score / len(submissions)
 
@@ -406,6 +423,8 @@ async def get_student(student_id: str):
     student["total_submissions"] = len(submissions)
 
     return student
+
+
 @router.get("/organization/{org_id}")
 async def get_org_students(org_id: str):
 
@@ -421,6 +440,8 @@ async def get_org_students(org_id: str):
         students.append(student)
 
     return students
+
+
 @router.get("/year-group/{year_group}")
 async def get_students_by_year_group(
     year_group: str
@@ -438,6 +459,8 @@ async def get_students_by_year_group(
         students.append(student)
 
     return students
+
+
 @router.put("/suspend/{student_id}")
 async def suspend_student(student_id: str):
 
@@ -453,6 +476,8 @@ async def suspend_student(student_id: str):
     return {
         "message": "Student suspended"
     }
+
+
 @router.put("/activate/{student_id}")
 async def activate_student(student_id: str):
 
@@ -468,6 +493,8 @@ async def activate_student(student_id: str):
     return {
         "message": "Student activated"
     }
+
+
 @router.get("/dashboard/{student_id}")
 async def student_dashboard(student_id: str):
 
@@ -488,6 +515,8 @@ async def student_dashboard(student_id: str):
         "available_quizzes": quizzes,
         "status": student["status"]
     }
+
+
 @router.get("/results/{student_id}")
 async def student_results(student_id: str):
 
@@ -502,6 +531,7 @@ async def student_results(student_id: str):
         results.append(submission)
 
     return results
+
 
 @router.get("/results/{student_id}/export")
 async def export_student_results(
@@ -565,6 +595,7 @@ async def export_student_results(
         detail="Invalid export format. Use csv, excel, or pdf"
     )
 
+
 @router.get("/{student_id}/certificate/{quiz_id}")
 async def generate_certificate(
     student_id: str,
@@ -613,6 +644,7 @@ async def generate_certificate(
             f"attachment; filename={filename}"
         }
     )
+
 
 @router.get("/quiz-results/{quiz_id}/export")
 async def export_quiz_results(
@@ -669,6 +701,7 @@ async def export_quiz_results(
         detail="Invalid export format. Use csv, excel, or pdf"
     )
 
+
 @router.get("/notifications/{student_id}")
 async def notifications(student_id: str):
 
@@ -681,11 +714,27 @@ async def notifications(student_id: str):
         notifications.append(item)
 
     return notifications
+
+
 @router.put("/{student_id}/year-group")
 async def update_year_group(
     student_id: str,
     year_group: str
 ):
+    student = await db.users.find_one({"student_id": student_id})
+    if not student:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    try:
+        year_group = normalize_school_level(student.get("country"), year_group)
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
 
     await db.users.update_one(
         {"student_id": student_id},
@@ -699,6 +748,8 @@ async def update_year_group(
     return {
         "message": "Year group updated"
     }
+
+
 @router.get("/{student_id}/dashboard")
 async def dashboard(student_id: str):
 
@@ -712,27 +763,45 @@ async def dashboard(student_id: str):
             detail="Student not found"
         )
 
+    year_group = student.get("year_group")
+    org_id = student.get("organization_id")
+    user_id = str(student.get("_id"))
+
+    or_conds = [{"target_type": "everyone"}]
+    if year_group:
+        or_conds.append({"target_type": "year_group", "target_ids": year_group})
+    if org_id:
+        or_conds.append({"target_type": "organization", "target_ids": org_id})
+    if student_id or user_id:
+        or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
+
+    matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+
+    quiz_object_ids = []
+    for q_id in matching_quiz_ids:
+        try:
+            quiz_object_ids.append(ObjectId(q_id))
+        except:
+            pass
+
     available_quizzes = await db.quizzes.count_documents(
-        {
-            "assigned_year_groups":
-                student["year_group"]
-        }
+        {"_id": {"$in": quiz_object_ids}}
     )
 
     attempted = await db.submissions.count_documents(
-        {
-            "student_id": student_id
-        }
+        {"student_id": student_id}
     )
 
     return {
         "student_name": student["name"],
         "student_type": student["student_type"],
-        "year_group": student["year_group"],
+        "year_group": year_group,
         "available_quizzes": available_quizzes,
         "quizzes_attempted": attempted,
         "status": student["status"]
     }
+
+
 @router.get("/available-quizzes/{student_id}")
 async def available_quizzes(student_id: str):
     student = await db.users.find_one(
@@ -741,11 +810,30 @@ async def available_quizzes(student_id: str):
     if not student:
         return {"message": "Student not found"}
 
+    year_group = student.get("year_group")
+    org_id = student.get("organization_id")
+    user_id = str(student.get("_id"))
+
+    or_conds = [{"target_type": "everyone"}]
+    if year_group:
+        or_conds.append({"target_type": "year_group", "target_ids": year_group})
+    if org_id:
+        or_conds.append({"target_type": "organization", "target_ids": org_id})
+    if student_id or user_id:
+        or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
+
+    matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+
+    quiz_object_ids = []
+    for q_id in matching_quiz_ids:
+        try:
+            quiz_object_ids.append(ObjectId(q_id))
+        except:
+            pass
+
     quizzes = []
     async for quiz in db.quizzes.find(
-        {
-            "year_group": student["year_group"]
-        }
+        {"_id": {"$in": quiz_object_ids}}
     ):
         quiz["_id"] = str(quiz["_id"])
         quizzes.append(quiz)
@@ -761,7 +849,7 @@ async def add_student(user: UserCreate):
     """
     Add a new student to the system
     """
-    
+
     existing = await db.users.find_one(
         {
             "email": user.email
@@ -777,10 +865,11 @@ async def add_student(user: UserCreate):
     student_id = str(uuid4())
     payload = {
         "student_id": student_id,
-        "name": user.name,
+        "name": f"{user.first_name} {user.last_name}".strip(),
         "email": user.email,
         "password": hash_password(user.password),
         "role": "student",
+        "student_type": user.student_type,
         "year_group": user.year_group,
         "organization_id": user.organization_id,
         "organization_name": user.organization_name,
@@ -796,5 +885,5 @@ async def add_student(user: UserCreate):
         "id": str(result.inserted_id),
         "student_id": student_id,
         "email": user.email,
-        "name": user.name
+        "name": payload["name"]
     }
