@@ -1,6 +1,6 @@
 # schemas/quiz.py
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, model_validator,EmailStr
 from typing import List, Literal, Optional
 
 

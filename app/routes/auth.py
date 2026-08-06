@@ -458,7 +458,19 @@ async def verify_otp(payload: OTPVerify):
         }
     )
 
-    return {"message": "Email verified successfully. You can now login."}
+    token = create_access_token({
+        "user_id": str(user["_id"]),
+        "role": "student",
+        "student_type": user.get("student_type", "solo"),
+        "year_group": user.get("year_group"),
+    })
+
+    return {
+        "message": "Email verified successfully. You can now login.",
+        "access_token": token,
+        "token_type": "bearer",
+        "role": "student",
+    }
 
 
 # ==================================================

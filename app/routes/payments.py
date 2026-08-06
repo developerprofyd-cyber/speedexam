@@ -28,7 +28,8 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from app.core.config import settings
-from app.core.security import _decode_token
+from app.core.email import send_payment_reminder_email
+from app.core.security import _decode_token, get_current_admin
 from app.database.mongodb import db
 from app.models.payment import CreateCheckoutRequest
 from app.services.stripe_service import (
@@ -137,6 +138,16 @@ async def _mark_payment_paid(
     return {"status": "paid", "subscription_status": "active"}
 
 
+def _school_discount_percent(student_count: int) -> int:
+    if student_count >= 100:
+        return 20
+    if student_count >= 60:
+        return 15
+    if student_count >= 30:
+        return 10
+    return 0
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
@@ -148,7 +159,81 @@ async def get_pricing():
     Returns the full country-based pricing table.
     No authentication required — call this from the registration/pricing page.
     """
-    return {"pricing": all_pricing()}
+    return {
+        "pricing": all_pricing(),
+        "school_discounts": [
+            {"min_students": 30, "discount_percent": 10},
+            {"min_students": 60, "discount_percent": 15},
+            {"min_students": 100, "discount_percent": 20},
+        ],
+    }
+
+
+@router.get("/unpaid-students", summary="List unpaid students for admin")
+async def get_unpaid_students(admin: dict = Depends(get_current_admin)):
+    """
+    Return students who do not have an active subscription.
+    This is intended for admin dashboards and reporting.
+    """
+    unpaid_filter = {
+        "role": "student",
+        "subscription_status": {"$ne": "active"},
+    }
+    unpaid_students = await db.users.find(unpaid_filter).to_list(length=None)
+
+    return {
+        "count": len(unpaid_students),
+        "students": [
+            {
+                "id": str(student["_id"]),
+                "name": student.get("name"),
+                "email": student.get("email"),
+                "country": student.get("country"),
+                "organization_id": student.get("organization_id"),
+                "subscription_status": student.get("subscription_status", "inactive"),
+                "created_at": student.get("created_at"),
+            }
+            for student in unpaid_students
+        ],
+    }
+
+
+@router.post("/unpaid-students/reminders", summary="Send reminder emails to unpaid students")
+async def send_unpaid_student_reminders(admin: dict = Depends(get_current_admin)):
+    """
+    Send reminder emails to students whose subscription is not active.
+    """
+    unpaid_filter = {
+        "role": "student",
+        "subscription_status": {"$ne": "active"},
+    }
+    unpaid_students = await db.users.find(unpaid_filter).to_list(length=None)
+
+    results = []
+    for student in unpaid_students:
+        email = student.get("email")
+        name = student.get("name") or "Student"
+        if not email:
+            results.append({"id": str(student["_id"]), "status": "missing_email"})
+            continue
+
+        sent = send_payment_reminder_email(
+            to_email=email,
+            student_name=name,
+            amount=10.0,
+            currency="USD",
+            instructions_url=None,
+        )
+        results.append({
+            "id": str(student["_id"]),
+            "email": email,
+            "sent": bool(sent),
+        })
+
+    return {
+        "sent_count": sum(1 for result in results if result.get("sent")),
+        "results": results,
+    }
 
 
 # 2. Create Stripe Checkout Session
@@ -176,15 +261,24 @@ async def create_checkout(
             ),
         )
 
-    # Validate country is in the pricing table
-    try:
-        amount_cents, currency, _ = get_price_for_country(country)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    # Base price is fixed at $10 USD for all countries
+    amount_cents, currency, _ = get_price_for_country(country)
 
-    # Prevent duplicate active subscriptions
     payer_type = payer["payer_type"]
     payer_id = payer["payer_id"]
+    discount_percent = 0
+    student_count = None
+
+    if payer_type == "organization":
+        student_count = await db.users.count_documents({
+            "role": "student",
+            "organization_id": payer_id,
+        })
+        discount_percent = _school_discount_percent(student_count)
+        if discount_percent > 0:
+            amount_cents = int(round(amount_cents * (100 - discount_percent) / 100))
+
+    # Prevent duplicate active subscriptions
 
     existing_paid = await db.payments.find_one({
         "payer_id": payer_id,
@@ -205,6 +299,8 @@ async def create_checkout(
             country=country,
             payer_email=payer["email"],
             frontend_url=settings.FRONTEND_URL,
+            amount_cents=amount_cents,
+            discount_percent=discount_percent,
         )
     except stripe_lib.error.StripeError as exc:
         raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
@@ -218,18 +314,26 @@ async def create_checkout(
         "currency": currency,
         "amount": amount_cents / 100,
         "amount_cents": amount_cents,
+        "discount_percent": discount_percent,
+        "original_amount_cents": get_price_for_country(country)[0],
+        "student_count": student_count,
         "stripe_session_id": session.id,
         "status": "pending",
         "created_at": datetime.utcnow(),
     })
 
-    return {
+    response = {
         "checkout_url": session.url,
         "session_id": session.id,
         "amount": amount_cents / 100,
         "currency": currency.upper(),
         "country": country,
     }
+    if discount_percent > 0:
+        response["discount_percent"] = discount_percent
+        response["student_count"] = student_count
+        response["original_amount"] = get_price_for_country(country)[0] / 100
+    return response
 
 
 # 3. Verify a Checkout session (replaces the webhook confirmation step)

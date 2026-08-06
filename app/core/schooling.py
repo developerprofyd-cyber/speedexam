@@ -67,7 +67,7 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
 
     config = SCHOOLING_CONFIGS[normalized_country]
     match = re.fullmatch(
-        rf"{config.term}\s+(\d+)",
+        rf"{config.term}\s+(\d+)(?:\s*\(.*\))?",
         school_level.strip(),
         flags=re.IGNORECASE,
     )

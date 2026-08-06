@@ -2,13 +2,10 @@
 """
 Central Stripe service for QuestX.
 
-Pricing (per country, one-time annual access fee):
-  US          → $13  USD
-  UK          → £10  GBP
-  Ireland     → €10  EUR
-  Canada      → $18  CAD
-  Australia   → $18  AUD
-  New Zealand → $18  NZD
+Pricing is now a fixed one-time annual access fee:
+  All countries → $10 USD
+
+School discounts are applied for organizations based on student count.
 """
 
 import stripe
@@ -18,19 +15,23 @@ from app.core.config import settings
 stripe.api_key = settings.STRIPE_SECRET_KEY
 
 
-# ── Pricing table ─────────────────────────────────────────────────────────────
+# ── Pricing constants ──────────────────────────────────────────────────────────
+DEFAULT_PRICE_CENTS = 1000
+DEFAULT_CURRENCY = "usd"
+DEFAULT_SYMBOL = "$"
+
 # Keys are canonical country names (same values stored in db.users.country /
 # db.organizations.country after normalize_country() is applied).
 #
 # Format: "COUNTRY_KEY": (amount_in_cents, currency_code, display_symbol)
 
 PRICING_TABLE: dict[str, tuple[int, str, str]] = {
-    "USA":         (1300, "usd", "$"),
-    "UK":          (1000, "gbp", "£"),
-    "Ireland":     (1000, "eur", "€"),
-    "Canada":      (1800, "cad", "$"),
-    "Australia":   (1800, "aud", "$"),
-    "New Zealand": (1800, "nzd", "$"),
+    "USA":         (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
+    "UK":          (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
+    "Ireland":     (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
+    "Canada":      (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
+    "Australia":   (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
+    "New Zealand": (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL),
 }
 
 # Friendly display name used in the Stripe product line item
@@ -42,16 +43,9 @@ PRODUCT_NAME = "QuestX Annual Subscription"
 def get_price_for_country(country: str) -> tuple[int, str, str]:
     """
     Return (amount_cents, currency, symbol) for the given country string.
-    Raises ValueError when the country is not in the pricing table.
+    If the country is not in the pricing table, fall back to the default fixed price.
     """
-    entry = PRICING_TABLE.get(country)
-    if not entry:
-        supported = ", ".join(PRICING_TABLE.keys())
-        raise ValueError(
-            f"No pricing available for country '{country}'. "
-            f"Supported: {supported}"
-        )
-    return entry
+    return PRICING_TABLE.get(country, (DEFAULT_PRICE_CENTS, DEFAULT_CURRENCY, DEFAULT_SYMBOL))
 
 
 def all_pricing() -> list[dict]:
@@ -77,16 +71,26 @@ def create_checkout_session(
     country: str,        # e.g. "USA", "UK"
     payer_email: str,
     frontend_url: str,
+    amount_cents: int | None = None,
+    discount_percent: int = 0,
 ) -> stripe.checkout.Session:
     """
     Build and return a Stripe Checkout Session.
 
     Metadata stored on the session:
-        payer_type  → used in the webhook to know which collection to update
-        payer_id    → _id of the student/org document
-        country     → for auditing
+        payer_type      → used in the webhook to know which collection to update
+        payer_id        → _id of the student/org document
+        country         → for auditing
+        discount_percent→ school discount applied to this checkout
     """
-    amount_cents, currency, _ = get_price_for_country(country)
+    if amount_cents is None:
+        amount_cents, currency, _ = get_price_for_country(country)
+    else:
+        _, currency, _ = get_price_for_country(country)
+
+    product_name = PRODUCT_NAME
+    if discount_percent > 0:
+        product_name = f"{PRODUCT_NAME} ({discount_percent}% school discount)"
 
     session = stripe.checkout.Session.create(
         mode="payment",
@@ -96,7 +100,7 @@ def create_checkout_session(
             {
                 "price_data": {
                     "currency": currency,
-                    "product_data": {"name": PRODUCT_NAME},
+                    "product_data": {"name": product_name},
                     "unit_amount": amount_cents,
                 },
                 "quantity": 1,
@@ -106,6 +110,7 @@ def create_checkout_session(
             "payer_type": payer_type,
             "payer_id": payer_id,
             "country": country,
+            "discount_percent": str(discount_percent),
         },
         success_url=(
             f"{frontend_url}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"

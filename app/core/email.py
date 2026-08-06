@@ -71,3 +71,64 @@ def send_otp_email(to_email: str, otp: str, student_name: str):
     except ClientError as e:
         print(f"[OTP EMAIL] SES send failed for {to_email}: {e.response['Error']['Message']}")
         return False
+
+
+def send_email(to_email: str, subject: str, html_body: str):
+    print(f"[EMAIL] To: {to_email} | Subject: {subject}")
+
+    if not settings.SES_FROM_EMAIL:
+        print("[EMAIL] SES sender email is not configured. Email printed to console only.")
+        return False
+
+    ses_client = _get_ses_client()
+    if not ses_client:
+        print("[EMAIL] SES is unavailable. Email printed to console only.")
+        return False
+
+    try:
+        ses_client.send_email(
+            Source=settings.SES_FROM_EMAIL,
+            Destination={"ToAddresses": [to_email]},
+            Message={
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {
+                    "Html": {"Data": html_body, "Charset": "UTF-8"},
+                },
+            },
+        )
+        print(f"[EMAIL SENT] {to_email}")
+        return True
+    except ClientError as e:
+        print(f"[EMAIL] SES send failed for {to_email}: {e.response['Error']['Message']}")
+        return False
+
+
+def send_payment_reminder_email(
+    to_email: str,
+    student_name: str,
+    amount: float = 10.0,
+    currency: str = "USD",
+    instructions_url: str | None = None,
+):
+    subject = "QuestX payment reminder"
+    checkout_line = (
+        f"<p>Please complete your payment of <strong>{currency} {amount:.2f}</strong> "
+        "to activate your QuestX subscription.</p>"
+    )
+    if instructions_url:
+        checkout_line += (
+            f"<p><a href=\"{instructions_url}\">Click here to pay now</a>.</p>"
+        )
+    html_body = f"""
+        <div style=\"font-family: Arial, sans-serif; max-width: 520px;
+                    margin: auto; padding: 28px; background: #f7f7f7;
+                    border-radius: 12px;\">
+            <h2 style=\"color: #2E3A59;\">QuestX Payment Reminder</h2>
+            <p>Hi <strong>{student_name}</strong>,</p>
+            {checkout_line}
+            <p>If you already completed your payment, please disregard this message.</p>
+            <hr style=\"border:none; border-top:1px solid #ddd; margin:24px 0;\">
+            <p style=\"color: #777; font-size: 14px;\">— QuestX Team</p>
+        </div>
+    """
+    return send_email(to_email, subject, html_body)
