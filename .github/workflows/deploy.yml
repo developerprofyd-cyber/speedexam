@@ -20,7 +20,7 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
-            cd /home/ubuntu/profyd_qas
+            cd /var/www/questxbackend/quiz-system-backend
             git pull origin main
             source venv/bin/activate
             pip install -r requirements.txt
