@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 
 from pydantic_settings import BaseSettings
 
@@ -6,12 +6,29 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     APP_NAME: str = "QuestX API"
 
+    # ── Environment ────────────────────────────────────────────────────────────
+    # Set to "production" in prod to tighten security (CORS, docs, etc.)
+    ENVIRONMENT: str = "development"
+
     MONGO_URL: str
     DATABASE_NAME: str
 
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+
+    # ── Security ───────────────────────────────────────────────────────────────
+    # Comma-separated list of allowed origins, e.g.
+    #   ALLOWED_ORIGINS=https://questxquiz.com,https://app.questxquiz.com
+    # Falls back to FRONTEND_URL when not set.
+    ALLOWED_ORIGINS: str = "https://questxquiz.com,http://127.0.0.1:3000,http://localhost:3000"
+
+    # Maximum allowed request body size in megabytes (0 = disabled)
+    MAX_UPLOAD_SIZE_MB: int = 10
+
+    # Rate limit applied globally: "<count> per <period>"
+    # e.g. "60/minute", "200/hour"
+    RATE_LIMIT: str = "60/minute"
 
     RESEND_API_KEY: str
     RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
