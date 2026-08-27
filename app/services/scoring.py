@@ -2,28 +2,8 @@ from bson import ObjectId
 from app.database.mongodb import db
 
 
-def _normalize_fill_blank_answer(value: str, case_sensitive: bool = False):
-    normalized = " ".join(str(value).strip().split())
-    if case_sensitive:
-        return normalized
-    return normalized.lower()
-
-
 def is_correct_answer(answer: dict, question: dict):
     selected = answer.get("selected_option", "")
-
-    if question.get("question_type", "mcq") == "fill_blank":
-        case_sensitive = question.get("case_sensitive", False)
-        accepted_answers = question.get("acceptable_answers") or [
-            question.get("correct_answer", "")
-        ]
-
-        normalized_selected = _normalize_fill_blank_answer(selected, case_sensitive)
-
-        return normalized_selected in {
-            _normalize_fill_blank_answer(item, case_sensitive)
-            for item in accepted_answers
-        }
 
     # mcq: correct_answer is an index ("0"-"3"); selected_option may be
     # either that same index OR the literal option text depending on frontend.

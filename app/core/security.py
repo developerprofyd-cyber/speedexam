@@ -114,6 +114,22 @@ def get_current_admin(
     return payload
 
 
+async def try_get_admin(token: str | None) -> bool:
+    if not token:
+        return False
+
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM]
+        )
+    except JWTError:
+        return False
+
+    return payload.get("role") == "admin"
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)
 ) -> dict:

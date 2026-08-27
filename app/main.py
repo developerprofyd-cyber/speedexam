@@ -17,6 +17,7 @@ from .routes.student import router as student_router
 from .routes.quiz_attempts import router as quiz_attempt_router
 from .routes.organization import router as organization_router
 from .routes.payments import router as payments_router
+from .routes.blogs import router as blogs_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -70,7 +71,7 @@ app.add_middleware(
 )
 
 # 2. Rate limiting (SlowAPI must come after CORS so preflight OPTIONS pass first)
-app.add_middleware(SlowAPIMiddleware)
+# app.add_middleware(SlowAPIMiddleware)
 
 # 3. GZip compression for large responses (threshold: 1 KB)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -121,6 +122,7 @@ app.include_router(student_router)
 app.include_router(quiz_attempt_router)
 app.include_router(organization_router)
 app.include_router(payments_router)
+app.include_router(blogs_router)
 
 
 # ── Health / Root ──────────────────────────────────────────────────────────────
@@ -136,4 +138,4 @@ async def root():
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Lightweight liveness probe for load balancers and uptime monitors."""
-    return {"status": "healthy"}
+    return {"status": "healthy"}

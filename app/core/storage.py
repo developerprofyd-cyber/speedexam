@@ -63,3 +63,30 @@ def upload_file_to_storage(file_bytes: bytes, filename: str, content_type: str, 
         return f"https://{bucket_name}.{settings.DO_REGION}.digitaloceanspaces.com/{key}"
 
     return f"https://{bucket_name}.s3.{settings.AWS_REGION}.amazonaws.com/{key}"
+
+
+def upload_blog_image(file_bytes: bytes, object_key: str, content_type: str) -> str:
+    bucket_name = settings.S3_BUCKET_NAME or settings.DO_BUCKET_NAME
+    if not bucket_name:
+        raise RuntimeError("Storage bucket name is not configured")
+
+    client = _get_s3_client()
+    client.put_object(
+        Bucket=bucket_name,
+        Key=object_key,
+        Body=file_bytes,
+        ContentType=content_type,
+        ACL="public-read",
+    )
+
+    if settings.S3_PUBLIC_BASE_URL:
+        return f"{settings.S3_PUBLIC_BASE_URL.rstrip('/')}/{object_key}"
+
+    if settings.S3_ENDPOINT_URL:
+        endpoint = settings.S3_ENDPOINT_URL.rstrip("/")
+        return f"{endpoint}/{bucket_name}/{object_key}"
+
+    if settings.DO_REGION:
+        return f"https://{bucket_name}.{settings.DO_REGION}.digitaloceanspaces.com/{object_key}"
+
+    return f"https://{bucket_name}.s3.{settings.AWS_REGION}.amazonaws.com/{object_key}"

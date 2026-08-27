@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     # Comma-separated list of allowed origins, e.g.
     #   ALLOWED_ORIGINS=https://questxquiz.com,https://app.questxquiz.com
     # Falls back to FRONTEND_URL when not set.
-    ALLOWED_ORIGINS: str = "https://questxquiz.com,http://127.0.0.1:3000,http://localhost:3000"
+    ALLOWED_ORIGINS: str = "https://questxquiz.com,http://localhost:3000"
 
     # Maximum allowed request body size in megabytes (0 = disabled)
     MAX_UPLOAD_SIZE_MB: int = 10

@@ -13,28 +13,20 @@ TimerMode = Literal["overall", "per-question", "none"]
 
 class QuestionCreate(BaseModel):
     id: Optional[str] = None
-    question_type: Literal["mcq", "fill_blank"] = "mcq"
-    text: str                                    # question body
-    options: Optional[List[str]] = None          # required for mcq, empty for fill_blank
-    correct_answer: str                          # mcq index ("0"-"3") or fill_blank text
-    acceptable_answers: Optional[List[str]] = None
-    case_sensitive: bool = False
+    question_type: Literal["mcq"] = "mcq"
+    text: Optional[str] = None                   # question body
+    options: List[str]                            # exactly 4 options
+    correct_answer: str                           # option index ("0"-"3")
     image_url: Optional[str] = None             # e.g. "question-1.jpg" or null
     marks: int = 1
 
     @model_validator(mode="after")
     def validate_question_type(self):
-        if self.question_type == "mcq":
-            if not self.options or len(self.options) != 4:
-                raise ValueError("MCQ questions must have exactly 4 options")
+        if len(self.options) != 4:
+            raise ValueError("MCQ questions must have exactly 4 options")
 
-            if self.correct_answer not in {"0", "1", "2", "3"}:
-                raise ValueError("MCQ correct_answer must be one of: 0, 1, 2, 3")
-
-        if self.question_type == "fill_blank":
-            self.options = []
-            if not self.correct_answer.strip():
-                raise ValueError("Fill blank correct_answer is required")
+        if self.correct_answer not in {"0", "1", "2", "3"}:
+            raise ValueError("MCQ correct_answer must be one of: 0, 1, 2, 3")
 
         return self
 
