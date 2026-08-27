@@ -777,6 +777,11 @@ async def dashboard(student_id: str):
 
     matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
 
+    submitted_quiz_ids = set(await db.submissions.distinct(
+        "quiz_id",
+        {"student_id": student_id, "quiz_id": {"$in": matching_quiz_ids}},
+    ))
+
     quiz_object_ids = []
     for q_id in matching_quiz_ids:
         try:
@@ -836,6 +841,7 @@ async def available_quizzes(student_id: str):
         {"_id": {"$in": quiz_object_ids}}
     ):
         quiz["_id"] = str(quiz["_id"])
+        quiz["submitted"] = quiz["_id"] in submitted_quiz_ids
         quizzes.append(quiz)
     return quizzes
 

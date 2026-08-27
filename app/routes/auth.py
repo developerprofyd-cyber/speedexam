@@ -575,6 +575,14 @@ async def organization_register(org: OrganizationRegister):
             {
                 "$set": {
                     "name": org.name,
+                    "school_email": org.school_email,
+                    "school_phone": org.school_phone,
+                    "coordinator_name": org.coordinator_name,
+                    "coordinator_email": org.coordinator_email,
+                    "coordinator_phone": org.coordinator_phone,
+                    "city": org.city,
+                    "state": org.state,
+                    "address": org.address,
                     "password": hash_password(org.password),
                     "otp": otp,
                     "otp_expiry": otp_expiry
@@ -591,6 +599,14 @@ async def organization_register(org: OrganizationRegister):
         payload = {
             "name": org.name,
             "contact_email": org.contact_email,
+            "school_email": org.school_email,
+            "school_phone": org.school_phone,
+            "coordinator_name": org.coordinator_name,
+            "coordinator_email": org.coordinator_email,
+            "coordinator_phone": org.coordinator_phone,
+            "city": org.city,
+            "state": org.state,
+            "address": org.address,
             "password": hash_password(org.password),
             "code": org_code,
             "otp": otp,
