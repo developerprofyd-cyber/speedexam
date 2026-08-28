@@ -775,6 +775,15 @@ async def dashboard(student_id: str):
     if student_id or user_id:
         or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
 
+    group_ids = [
+        str(gid)
+        for gid in await db.groups.distinct(
+            "_id", {"student_ids": {"$in": [student_id, user_id]}}
+        )
+    ]
+    if group_ids:
+        or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
+
     matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
 
     submitted_quiz_ids = set(await db.submissions.distinct(
@@ -827,7 +836,21 @@ async def available_quizzes(student_id: str):
     if student_id or user_id:
         or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
 
+    group_ids = [
+        str(gid)
+        for gid in await db.groups.distinct(
+            "_id", {"student_ids": {"$in": [student_id, user_id]}}
+        )
+    ]
+    if group_ids:
+        or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
+
     matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+
+    submitted_quiz_ids = set(await db.submissions.distinct(
+        "quiz_id",
+        {"student_id": student_id, "quiz_id": {"$in": matching_quiz_ids}},
+    ))
 
     quiz_object_ids = []
     for q_id in matching_quiz_ids:
@@ -839,7 +862,7 @@ async def available_quizzes(student_id: str):
     quizzes = []
     async for quiz in db.quizzes.find(
         {"_id": {"$in": quiz_object_ids}}
-    ):
+    ).sort("_id", -1):
         quiz["_id"] = str(quiz["_id"])
         quiz["submitted"] = quiz["_id"] in submitted_quiz_ids
         quizzes.append(quiz)

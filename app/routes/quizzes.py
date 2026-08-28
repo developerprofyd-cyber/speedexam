@@ -111,6 +111,7 @@ async def upload_quiz_image(file: UploadFile = File(...)):
 async def create_quiz(quiz: QuizCreate):
     quiz_data = quiz.model_dump()
     _process_question_images(quiz_data)
+    quiz_data["created_at"] = datetime.utcnow()
 
     result = await db.quizzes.insert_one(quiz_data)
 
@@ -122,7 +123,9 @@ async def create_quiz(quiz: QuizCreate):
 @router.get("/")
 async def get_quizzes():
     quizzes = []
-    cursor = db.quizzes.find()
+    # Mongo ObjectIds are time-ordered, so this also orders legacy quizzes
+    # that were created before the created_at field was added.
+    cursor = db.quizzes.find().sort("_id", -1)
     async for quiz in cursor:
         quiz["_id"] = str(quiz["_id"])
         quizzes.append(quiz)
@@ -198,12 +201,21 @@ async def get_quiz(
             year_group = student.get("year_group")
             org_id = student.get("organization_id")
             user_id = str(student.get("_id"))
-            
+
+            # Groups this student belongs to (ids as strings, matching how
+            # assignment target_ids are stored by the /assign endpoint).
+            student_group_ids = {
+                str(gid)
+                for gid in await db.groups.distinct(
+                    "_id", {"student_ids": {"$in": [student_id, user_id]}}
+                )
+            }
+
             has_access = False
             async for assignment in db.quiz_assignments.find({"quiz_id": quiz_id}):
                 t_type = assignment.get("target_type")
                 t_ids = assignment.get("target_ids", [])
-                
+
                 if t_type == "everyone":
                     has_access = True
                     break
@@ -214,6 +226,9 @@ async def get_quiz(
                     has_access = True
                     break
                 elif t_type == "organization" and org_id and org_id in t_ids:
+                    has_access = True
+                    break
+                elif t_type == "group" and student_group_ids.intersection(t_ids):
                     has_access = True
                     break
                     

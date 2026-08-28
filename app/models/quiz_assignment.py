@@ -4,7 +4,7 @@ from datetime import datetime
 
 
 class QuizAssignmentCreate(BaseModel):
-    target_type: Literal["everyone", "organization", "year_group", "individual"]
+    target_type: Literal["everyone", "organization", "year_group", "individual", "group"]
     target_ids: List[str] = []
     assigned_by: Optional[str] = None
 

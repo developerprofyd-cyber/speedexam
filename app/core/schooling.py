@@ -66,9 +66,14 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
         raise ValueError(f"Country must be one of: {allowed}")
 
     config = SCHOOLING_CONFIGS[normalized_country]
+    # CSV files commonly contain ranges (for example, "Year 3–4") and may
+    # arrive with mojibake instead of an en dash. Preserve the term entered by
+    # the user so "Year 3" remains "Year 3" instead of becoming "Grade 3".
+    normalized_level = " ".join(school_level.strip().replace("â€“", "-").split())
+    normalized_level = normalized_level.replace("–", "-").replace("—", "-")
     match = re.fullmatch(
-        rf"{config.term}\s+(\d+)(?:\s*\(.*\))?",
-        school_level.strip(),
+        r"(Grade|Year)\s+(\d+)(?:(?:\s*-\s*|\s+)(\d+))?(?:\s*\(.*\))?",
+        normalized_level,
         flags=re.IGNORECASE,
     )
 
@@ -78,14 +83,24 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
             f"{config.min_level}-{config.max_level}"
         )
 
-    level = int(match.group(1))
+    term = match.group(1).capitalize()
+    level = int(match.group(2))
+    end_level = int(match.group(3)) if match.group(3) else None
     if level < config.min_level or level > config.max_level:
         raise ValueError(
             f"{normalized_country} school level must be {config.term} "
             f"{config.min_level}-{config.max_level}"
         )
 
-    return f"{config.term} {level}"
+    if end_level is not None:
+        if end_level < level or end_level > config.max_level:
+            raise ValueError(
+                f"{normalized_country} school level must be {config.term} "
+                f"{config.min_level}-{config.max_level}"
+            )
+        return f"{term} {level}–{end_level}"
+
+    return f"{term} {level}"
 
 
 def schooling_options() -> List[Dict]:

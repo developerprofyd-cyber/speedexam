@@ -18,6 +18,7 @@ from .routes.quiz_attempts import router as quiz_attempt_router
 from .routes.organization import router as organization_router
 from .routes.payments import router as payments_router
 from .routes.blogs import router as blogs_router
+from .routes.groups import router as groups_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -123,6 +124,7 @@ app.include_router(quiz_attempt_router)
 app.include_router(organization_router)
 app.include_router(payments_router)
 app.include_router(blogs_router)
+app.include_router(groups_router)
 
 
 # ── Health / Root ──────────────────────────────────────────────────────────────
