@@ -5,7 +5,7 @@ from fastapi import APIRouter, HTTPException
 from app.database.mongodb import db
 from app.models.quiz_attempt import StartAttempt, ProgressUpdate
 from app.services.scoring import calculate_score
-from app.services.ranking import generate_rankings
+from app.services.ranking_scheduler import schedule_ranking_regen
 
 router = APIRouter(
     prefix="/quiz-attempts",
@@ -165,7 +165,7 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
         {"$set": {"status": "submitted", "submitted_at": _now_utc()}}
     )
 
-    await generate_rankings(attempt["quiz_id"])
+    schedule_ranking_regen(attempt["quiz_id"])
 
     return {
         "auto_submitted": True,
@@ -473,7 +473,7 @@ async def submit_attempt(attempt_id: str):
         {"$set": {"status": "submitted", "submitted_at": _now_utc()}}
     )
 
-    await generate_rankings(attempt["quiz_id"])
+    schedule_ranking_regen(attempt["quiz_id"])
 
     return {
         "message": "Quiz submitted successfully",

@@ -27,4 +27,8 @@ jobs:
             git reset --hard origin/main
             source venv/bin/activate
             pip install -r requirements.txt
-            pm2 restart questx-backend
+            # both are idempotent and non-fatal (|| true) so a failure never blocks the deploy
+            python -m scripts.create_indexes || true
+            python -m scripts.migrate_blogs_html --apply || true
+            # reload the running process with the new code (works for run.py or gunicorn)
+            pm2 reload questx-backend --update-env || pm2 restart questx-backend

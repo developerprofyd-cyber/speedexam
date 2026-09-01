@@ -1,11 +1,13 @@
 from datetime import datetime
+from typing import Optional
 from uuid import uuid4
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from app.database.mongodb import db
 from bson import ObjectId
 from io import BytesIO, StringIO
 import csv
+import re
 from app.models.user import UserCreate
 from app.core.security import hash_password
 from app.core.schooling import normalize_school_level, schooling_options
@@ -348,33 +350,54 @@ def _create_certificate_pdf(student, quiz, submission):
 # ──────────────────────────────────────────────────────────────────────────────
 
 @router.get("/")
-async def get_students():
+async def get_students(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    search: Optional[str] = Query(None, description="matches name, email or student_id"),
+    year_group: Optional[str] = Query(None),
+    status: Optional[str] = Query(None, description="active | suspended"),
+):
+    """
+    Paginated student directory.
+
+    Returns { items, total, active_count, skip, limit }. `total` and
+    `active_count` reflect the current filter, not just the page.
+    """
+    query: dict = {"role": "student"}
+    if year_group:
+        query["year_group"] = year_group
+    if status:
+        query["status"] = status
+    if search and search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [{"name": rx}, {"email": rx}, {"student_id": rx}]
+
+    total = await db.users.count_documents(query)
+    active_count = await db.users.count_documents({**query, "status": "active"})
 
     students = []
     student_ids = []
-
-    async for student in db.users.find(
-        {"role": "student"}
-    ):
+    cursor = db.users.find(query).sort("_id", -1).skip(skip).limit(limit)
+    async for student in cursor:
         student["_id"] = str(student["_id"])
         students.append(student)
         student_ids.append(student["student_id"])
 
-    # Single aggregation query to compute scores for all students at once
-    pipeline = [
-        {"$match": {"student_id": {"$in": student_ids}}},
-        {
-            "$group": {
-                "_id": "$student_id",
-                "total_score": {"$sum": "$score"},
-                "total_submissions": {"$sum": 1},
-            }
-        },
-    ]
-
+    # Score aggregation for just this page of students
     scores_by_student = {}
-    async for result in db.submissions.aggregate(pipeline):
-        scores_by_student[result["_id"]] = result
+    if student_ids:
+        pipeline = [
+            {"$match": {"student_id": {"$in": student_ids}}},
+            {
+                "$group": {
+                    "_id": "$student_id",
+                    "total_score": {"$sum": "$score"},
+                    "total_submissions": {"$sum": 1},
+                }
+            },
+        ]
+        async for result in db.submissions.aggregate(pipeline):
+            scores_by_student[result["_id"]] = result
 
     for student in students:
         stats = scores_by_student.get(student["student_id"])
@@ -392,7 +415,13 @@ async def get_students():
         student["average_score"] = round(average_score, 2)
         student["total_submissions"] = total_submissions
 
-    return students
+    return {
+        "items": students,
+        "total": total,
+        "active_count": active_count,
+        "skip": skip,
+        "limit": limit,
+    }
 
 
 @router.get("/{student_id}")

@@ -24,7 +24,7 @@ from datetime import datetime
 
 import stripe as stripe_lib
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from app.core.config import settings
@@ -170,19 +170,32 @@ async def get_pricing():
 
 
 @router.get("/unpaid-students", summary="List unpaid students for admin")
-async def get_unpaid_students(admin: dict = Depends(get_current_admin)):
+async def get_unpaid_students(
+    admin: dict = Depends(get_current_admin),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+):
     """
     Return students who do not have an active subscription.
-    This is intended for admin dashboards and reporting.
+    Paginated: { count (total matching), students, skip, limit }.
     """
     unpaid_filter = {
         "role": "student",
         "subscription_status": {"$ne": "active"},
     }
-    unpaid_students = await db.users.find(unpaid_filter).to_list(length=None)
+    total = await db.users.count_documents(unpaid_filter)
+    unpaid_students = (
+        await db.users.find(unpaid_filter)
+        .sort("_id", -1)
+        .skip(skip)
+        .limit(limit)
+        .to_list(length=limit)
+    )
 
     return {
-        "count": len(unpaid_students),
+        "count": total,
+        "skip": skip,
+        "limit": limit,
         "students": [
             {
                 "id": str(student["_id"]),

@@ -1,6 +1,7 @@
 import base64
 import mimetypes
 import os
+import re
 from pathlib import Path
 from uuid import uuid4
 
@@ -119,17 +120,29 @@ async def create_quiz(quiz: QuizCreate):
         "message": "Quiz Created",
         "quiz_id": str(result.inserted_id)
     }
-# get all quizzes
+# get all quizzes (paginated)
 @router.get("/")
-async def get_quizzes():
+async def get_quizzes(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    search: str | None = Query(None, description="matches the quiz title"),
+):
+    """Paginated quiz list. Returns { items, total, skip, limit }."""
+    query: dict = {}
+    if search and search.strip():
+        query["title"] = {"$regex": re.escape(search.strip()), "$options": "i"}
+
+    total = await db.quizzes.count_documents(query)
+
     quizzes = []
     # Mongo ObjectIds are time-ordered, so this also orders legacy quizzes
     # that were created before the created_at field was added.
-    cursor = db.quizzes.find().sort("_id", -1)
+    cursor = db.quizzes.find(query).sort("_id", -1).skip(skip).limit(limit)
     async for quiz in cursor:
         quiz["_id"] = str(quiz["_id"])
         quizzes.append(quiz)
-    return quizzes
+
+    return {"items": quizzes, "total": total, "skip": skip, "limit": limit}
 
 # get past quizzes (already closed)
 @router.get("/past")

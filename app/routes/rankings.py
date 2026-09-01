@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Query
 from bson import ObjectId
+from app.core.cache import cache_get_json, cache_set_json
 from app.database.mongodb import db
 from app.services.ranking import generate_rankings
 
@@ -21,6 +22,11 @@ async def _get_scope_rankings(
     scope_type: str,
     scope_value: str | None = None
 ) -> list:
+    cache_key = f"rank:{quiz_id}:{scope_type}:{scope_value or ''}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        return cached
+
     query: dict = {"quiz_id": quiz_id, "scope_type": scope_type}
     if scope_value:
         query["scope_value"] = scope_value
@@ -28,6 +34,8 @@ async def _get_scope_rankings(
     results = []
     async for doc in db.rankings.find(query).sort("position", 1):
         results.append(_serialize(doc))
+
+    await cache_set_json(cache_key, results, ttl=60)
     return results
 
 

@@ -10,7 +10,7 @@ from app.models.submission import (
 from app.services.scoring import (
     calculate_score
 )
-from app.services.ranking import generate_rankings
+from app.services.ranking_scheduler import schedule_ranking_regen
 
 router = APIRouter(
     prefix="/submissions",
@@ -69,7 +69,9 @@ async def submit_quiz(submission: SubmissionCreate):
     }
 
     insert_result = await db.submissions.insert_one(payload)
-    await generate_rankings(submission.quiz_id)
+    # Regenerate rankings off the request path — bursts of submissions for the
+    # same quiz collapse into a single regen (see ranking_scheduler).
+    schedule_ranking_regen(submission.quiz_id)
 
     return {
         "message": "Quiz submitted successfully",

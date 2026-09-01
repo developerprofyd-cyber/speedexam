@@ -20,15 +20,35 @@ class Settings(BaseSettings):
     # ── Security ───────────────────────────────────────────────────────────────
     # Comma-separated list of allowed origins, e.g.
     #   ALLOWED_ORIGINS=https://questxquiz.com,https://app.questxquiz.com
-    # Falls back to FRONTEND_URL when not set.
-    ALLOWED_ORIGINS: str = "https://questxquiz.com,http://localhost:3000"
+    # Falls back to FRONTEND_URL when not set. Both localhost and 127.0.0.1 are
+    # listed so browser→API calls work whichever host `next dev` is opened on.
+    ALLOWED_ORIGINS: str = (
+        "https://questxquiz.com,"
+        "http://localhost:3000,http://127.0.0.1:3000"
+    )
 
     # Maximum allowed request body size in megabytes (0 = disabled)
     MAX_UPLOAD_SIZE_MB: int = 10
 
     # Rate limit applied globally: "<count> per <period>"
     # e.g. "60/minute", "200/hour"
-    RATE_LIMIT: str = "60/minute"
+    RATE_LIMIT: str = "120/minute"
+
+    # Redis — response caching + shared rate-limit store + cross-worker lock.
+    #
+    # BLANK BY DEFAULT so a fresh deploy never depends on Redis: caching is a
+    # no-op, the rate limiter uses an in-memory store, the schedulers use a
+    # Mongo lock. Nothing crashes, nothing hangs.
+    #
+    # To turn it on, add to .env (after `apt install redis-server`):
+    #   REDIS_URL=redis://127.0.0.1:6379/0
+    # If it's set but Redis is down, the app pings once at startup and disables
+    # the cache for that process — still no crash, still no per-request hang.
+    REDIS_URL: str = ""
+
+    # Number of web workers (read by gunicorn.conf.py). Also settable via the
+    # standard WEB_CONCURRENCY env var.
+    WEB_CONCURRENCY: int = 3
 
     RESEND_API_KEY: str
     RESEND_FROM_EMAIL: str = "onboarding@resend.dev"

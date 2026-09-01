@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# deploy/vps-setup.sh — idempotent environment setup for the QuestX API.
+#
+#   bash deploy/vps-setup.sh          # run by the GitHub Action on every push
+#   sudo bash deploy/vps-setup.sh     # run once by hand to also install Redis
+#
+# Safe to run repeatedly. Steps that need root (installing Redis, editing nginx)
+# are skipped with a note when passwordless sudo isn't available — the app runs
+# fine without them.
+
+set -u
+
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$APP_DIR"
+VENV="$APP_DIR/venv"
+PY="$VENV/bin/python"
+PIP="$VENV/bin/pip"
+
+log()  { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[1;32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[1;33m! %s\033[0m\n' "$*"; }
+have_sudo() { command -v sudo >/dev/null && sudo -n true 2>/dev/null; }
+
+# ── 1. Python venv + requirements ───────────────────────────────────────────
+log "Python requirements"
+if [ ! -x "$PY" ]; then
+  warn "no venv at $VENV — creating one"
+  python3 -m venv "$VENV"
+fi
+"$PIP" install -q --upgrade pip
+"$PIP" install -q -r requirements.txt
+"$PY" - <<'EOF'
+import importlib
+for m in ("fastapi", "nh3", "redis", "gunicorn"):
+    importlib.import_module(m)
+print("  \033[1;32m✓\033[0m deps OK (fastapi, nh3, redis, gunicorn)")
+EOF
+
+# ── 2. Redis (optional — needs root) ────────────────────────────────────────
+log "Redis"
+if command -v redis-cli >/dev/null && redis-cli ping >/dev/null 2>&1; then
+  ok "already running"
+elif have_sudo; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq redis-server
+  if ! grep -q "QuestX cache tuning" /etc/redis/redis.conf 2>/dev/null; then
+    sudo tee -a /etc/redis/redis.conf >/dev/null <<'EOF'
+
+# QuestX cache tuning
+maxmemory 384mb
+maxmemory-policy allkeys-lru
+EOF
+  fi
+  sudo systemctl enable --now redis-server >/dev/null 2>&1 || true
+  sudo systemctl restart redis-server
+  redis-cli ping >/dev/null 2>&1 && ok "installed and running"
+else
+  warn "not installed and no passwordless sudo — run once by hand:"
+  warn "    sudo bash deploy/vps-setup.sh"
+  warn "the API works without Redis (caching just stays off)"
+fi
+
+# ── 3. .env — append missing keys only, never overwrite ─────────────────────
+log ".env"
+touch .env
+ensure_env() { grep -qE "^${1}=" .env || { echo "${1}=${2}" >> .env; ok "added ${1}"; }; }
+ensure_env ENVIRONMENT production
+if redis-cli ping >/dev/null 2>&1; then
+  ensure_env REDIS_URL redis://127.0.0.1:6379/0
+else
+  grep -qE "^REDIS_URL=" .env || ok "REDIS_URL left unset (Redis off)"
+fi
+
+# ── 4. DB indexes + blog migration (both idempotent) ───────────────────────
+log "Database indexes + migrations"
+"$PY" -m scripts.create_indexes || warn "index step failed (non-fatal)"
+"$PY" -m scripts.migrate_blogs_html --apply || warn "blog migration failed (non-fatal)"
+
+# ── 5. Process manager → gunicorn with workers ─────────────────────────────
+log "API process (gunicorn workers)"
+if ! command -v pm2 >/dev/null; then
+  warn "pm2 not found — start manually: $VENV/bin/gunicorn -c gunicorn.conf.py app.main:app"
+elif pm2 describe questx-backend 2>/dev/null | grep -q "gunicorn"; then
+  pm2 reload questx-backend --update-env >/dev/null && ok "reloaded (already on gunicorn)"
+else
+  warn "switching from single worker to gunicorn (3 workers)…"
+  pm2 delete questx-backend >/dev/null 2>&1 || true
+  pm2 start "$APP_DIR/deploy/ecosystem.config.js" >/dev/null
+  pm2 save >/dev/null
+  ok "gunicorn started"
+fi
+
+# ── 6. nginx upload size (detect + advise; no risky auto-edit) ─────────────
+log "nginx"
+if have_sudo; then
+  SITE="$(sudo grep -rl 'proxy_pass .*127.0.0.1:8000' /etc/nginx/sites-enabled/ 2>/dev/null | head -1 || true)"
+  if [ -n "${SITE}" ]; then
+    if sudo grep -q "client_max_body_size" "$SITE"; then
+      ok "client_max_body_size already set in $(basename "$SITE")"
+    else
+      warn "add  client_max_body_size 12m;  to the server{} block in $SITE  (for image uploads)"
+    fi
+  else
+    warn "couldn't find the API's nginx site — ensure client_max_body_size >= 12m"
+  fi
+else
+  warn "ensure your nginx server block has  client_max_body_size 12m;  (for image uploads)"
+fi
+
+# ── 7. Verify ──────────────────────────────────────────────────────────────
+log "Verify"
+sleep 3
+if curl -sf http://127.0.0.1:8000/health >/tmp/questx_health 2>/dev/null; then
+  ok "health: $(cat /tmp/questx_health)"
+else
+  warn "health check failed — check: pm2 logs questx-backend --lines 40"
+fi
+echo

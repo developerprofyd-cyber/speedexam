@@ -1,0 +1,2 @@
+# Install into the project venv:  pip install -r loadtest/requirements-loadtest.txt
+locust>=2.30

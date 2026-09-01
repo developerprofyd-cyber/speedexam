@@ -1,4 +1,7 @@
 from datetime import datetime
+
+from pymongo import UpdateOne
+
 from app.database.mongodb import db
 
 
@@ -43,11 +46,19 @@ async def _write_scope_rankings(
     """
     Sort submissions by tie-break rules, assign positions,
     upsert into db.rankings one record per submission per scope.
+
+    The ordering, positions and medals are unchanged — the per-document
+    ``update_one`` calls are just batched into one ``bulk_write`` round trip
+    per collection so a regen over N submissions is N inserts of latency,
+    not N sequential round trips.
     """
     if not submissions:
         return
 
     sorted_subs = sorted(submissions, key=_sort_key)
+
+    ranking_ops: list[UpdateOne] = []
+    submission_ops: list[UpdateOne] = []
 
     for position, sub in enumerate(sorted_subs, start=1):
         ranking_doc = {
@@ -71,7 +82,7 @@ async def _write_scope_rankings(
         }
 
         # Upsert: one record per (quiz_id, student_id, scope_type)
-        await db.rankings.update_one(
+        ranking_ops.append(UpdateOne(
             {
                 "quiz_id": quiz_id,
                 "student_id": sub["student_id"],
@@ -79,14 +90,19 @@ async def _write_scope_rankings(
             },
             {"$set": ranking_doc},
             upsert=True
-        )
+        ))
 
         # Also update the legacy rank field on the submission for backwards compat
         if scope_type == "global":
-            await db.submissions.update_one(
+            submission_ops.append(UpdateOne(
                 {"_id": sub["_id"]},
                 {"$set": {"rank": position, "medal": _medal(position)}}
-            )
+            ))
+
+    if ranking_ops:
+        await db.rankings.bulk_write(ranking_ops, ordered=False)
+    if submission_ops:
+        await db.submissions.bulk_write(submission_ops, ordered=False)
 
 
 # ─── Main entry point ─────────────────────────────────────────────────────────
@@ -158,5 +174,12 @@ async def generate_rankings(quiz_id: str) -> bool:
         await _write_scope_rankings(
             quiz_id, "year_group", year_group, subs, snapshot_at
         )
+
+    # Bust cached leaderboards for this quiz
+    try:
+        from app.core.cache import cache_delete_prefix
+        await cache_delete_prefix(f"rank:{quiz_id}:")
+    except Exception:
+        pass
 
     return True

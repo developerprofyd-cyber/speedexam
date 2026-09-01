@@ -9,6 +9,14 @@ from slowapi.middleware import SlowAPIMiddleware
 import logging
 
 from .core.config import settings
+from .core.cache import init_cache, redis_ping
+from .database.indexes import ensure_indexes
+from .services.ranking_scheduler import (
+    run_sweep_if_leader,
+    shutdown_ranking_scheduler,
+    start_ranking_sweep,
+)
+from .services.blog_scheduler import publish_due_posts, start_blog_scheduler, stop_blog_scheduler
 from .routes.auth import router as auth_router
 from .routes.quizzes import router as quiz_router
 from .routes.submissions import router as submission_router
@@ -19,6 +27,7 @@ from .routes.organization import router as organization_router
 from .routes.payments import router as payments_router
 from .routes.blogs import router as blogs_router
 from .routes.groups import router as groups_router
+from .routes.admin import router as admin_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -40,11 +49,31 @@ ALLOWED_ORIGINS = _get_allowed_origins()
 logger.info("CORS allowed origins: %s", ALLOWED_ORIGINS)
 
 # ── Rate Limiter ───────────────────────────────────────────────────────────────
-# Key function: use the real client IP (respects X-Forwarded-For behind proxies)
-limiter = Limiter(
+# Key function: use the real client IP (respects X-Forwarded-For behind proxies).
+# Use Redis as the shared store across workers *only if it actually answers* —
+# otherwise fall back to per-process in-memory counters so dev without Redis
+# still works.
+def _redis_reachable(url: str) -> bool:
+    import socket
+    from urllib.parse import urlparse
+    try:
+        p = urlparse(url)
+        with socket.create_connection((p.hostname or "127.0.0.1", p.port or 6379), timeout=1):
+            return True
+    except Exception:
+        return False
+
+
+_limiter_kwargs = dict(
     key_func=get_remote_address,
     default_limits=[settings.RATE_LIMIT],
 )
+if settings.REDIS_URL and _redis_reachable(settings.REDIS_URL):
+    _limiter_kwargs["storage_uri"] = settings.REDIS_URL
+    logger.info("Rate limiter: using Redis store")
+else:
+    logger.info("Rate limiter: using in-memory store (no Redis)")
+limiter = Limiter(**_limiter_kwargs)
 
 # ── App ────────────────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -72,7 +101,7 @@ app.add_middleware(
 )
 
 # 2. Rate limiting (SlowAPI must come after CORS so preflight OPTIONS pass first)
-# app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(SlowAPIMiddleware)
 
 # 3. GZip compression for large responses (threshold: 1 KB)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -125,6 +154,63 @@ app.include_router(organization_router)
 app.include_router(payments_router)
 app.include_router(blogs_router)
 app.include_router(groups_router)
+app.include_router(admin_router)
+
+
+# ── Startup / Shutdown ────────────────────────────────────────────────────────
+@app.on_event("startup")
+async def _init_cache() -> None:
+    """Ping Redis once; if it's not reachable the cache disables itself so no
+    request ever waits on a dead connection. Fully non-fatal."""
+    try:
+        await init_cache()
+    except Exception:  # pragma: no cover
+        logger.exception("init_cache() failed; continuing without Redis")
+
+
+@app.on_event("startup")
+async def _ensure_database_indexes() -> None:
+    """Create missing DB indexes. Idempotent and non-fatal."""
+    try:
+        await ensure_indexes()
+    except Exception:  # pragma: no cover - never block startup on this
+        logger.exception("ensure_indexes() failed; continuing without it")
+
+
+@app.on_event("startup")
+async def _start_ranking_scheduler() -> None:
+    """
+    Catch up any rankings that fell behind while the process was down, then
+    start the periodic safety-net sweep. Non-fatal.
+    """
+    try:
+        await run_sweep_if_leader()
+        start_ranking_sweep()
+    except Exception:  # pragma: no cover - never block startup on this
+        logger.exception("ranking scheduler startup failed; continuing")
+
+
+@app.on_event("startup")
+async def _start_blog_scheduler() -> None:
+    """Publish any scheduled posts that are already due, then run the loop."""
+    try:
+        await publish_due_posts()
+        start_blog_scheduler()
+    except Exception:  # pragma: no cover
+        logger.exception("blog scheduler startup failed; continuing")
+
+
+@app.on_event("shutdown")
+async def _stop_schedulers() -> None:
+    """Graceful shutdown for the background schedulers."""
+    try:
+        await shutdown_ranking_scheduler()
+    except Exception:  # pragma: no cover
+        logger.exception("ranking scheduler shutdown failed")
+    try:
+        await stop_blog_scheduler()
+    except Exception:  # pragma: no cover
+        logger.exception("blog scheduler shutdown failed")
 
 
 # ── Health / Root ──────────────────────────────────────────────────────────────
@@ -140,4 +226,4 @@ async def root():
 @app.get("/health", tags=["Health"])
 async def health_check():
     """Lightweight liveness probe for load balancers and uptime monitors."""
-    return {"status": "healthy"}
+    return {"status": "healthy", "redis": await redis_ping()}
