@@ -92,20 +92,24 @@ else
 fi
 
 # ── 6. nginx upload size (detect + advise; no risky auto-edit) ─────────────
+# MUST be >= the API's MAX_UPLOAD_SIZE_MB (default 25m). A too-small value makes
+# nginx reject image uploads with its own 413 before the app runs — and that
+# response has no CORS header, so the browser shows an opaque "Failed to fetch".
 log "nginx"
 if have_sudo; then
   SITE="$(sudo grep -rl 'proxy_pass .*127.0.0.1:8000' /etc/nginx/sites-enabled/ 2>/dev/null | head -1 || true)"
   if [ -n "${SITE}" ]; then
     if sudo grep -q "client_max_body_size" "$SITE"; then
-      ok "client_max_body_size already set in $(basename "$SITE")"
+      CUR="$(sudo grep -oE 'client_max_body_size[[:space:]]+[0-9]+[a-zA-Z]*' "$SITE" | head -1 || true)"
+      ok "client_max_body_size set in $(basename "$SITE")  ($CUR)  — ensure it is >= 30m"
     else
-      warn "add  client_max_body_size 12m;  to the server{} block in $SITE  (for image uploads)"
+      warn "add  client_max_body_size 30m;  to the server{} block in $SITE  (for image uploads)"
     fi
   else
-    warn "couldn't find the API's nginx site — ensure client_max_body_size >= 12m"
+    warn "couldn't find the API's nginx site — ensure client_max_body_size >= 30m"
   fi
 else
-  warn "ensure your nginx server block has  client_max_body_size 12m;  (for image uploads)"
+  warn "ensure your nginx server block has  client_max_body_size 30m;  (for image uploads)"
 fi
 
 # ── 7. Verify ──────────────────────────────────────────────────────────────

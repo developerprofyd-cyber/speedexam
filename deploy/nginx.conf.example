@@ -17,8 +17,11 @@ server {
     ssl_certificate     /etc/letsencrypt/live/api.questxquiz.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/api.questxquiz.com/privkey.pem;
 
-    # allow blog cover / inline image uploads (app caps at 10 MB)
-    client_max_body_size 12m;
+    # allow quiz / blog image uploads. MUST be >= the API's MAX_UPLOAD_SIZE_MB
+    # (default 25 MB) or nginx rejects big uploads with its own 413 *before* the
+    # request reaches the app — and that 413 has no CORS header, so the browser
+    # shows an opaque "Failed to fetch" / CORS error.
+    client_max_body_size 30m;
 
     # real client IP for the rate limiter
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

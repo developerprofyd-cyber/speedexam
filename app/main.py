@@ -89,25 +89,22 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
-# ── Middleware (applied in reverse order — bottom runs first) ──────────────────
+# ── Middleware ────────────────────────────────────────────────────────────────
+# Starlette applies `add_middleware` calls so the LAST one registered is the
+# OUTERMOST wrapper. CORS is registered last (see bottom of this section) so it
+# wraps every other middleware — including the body-size guard below. Without
+# that, a 413 returned by an inner middleware would reach the browser with no
+# Access-Control-Allow-Origin header and surface as an opaque CORS / "Failed to
+# fetch" error instead of a readable "payload too large".
 
-# 1. CORS — only the allowed origins, not wildcard "*"
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
-)
-
-# 2. Rate limiting (SlowAPI must come after CORS so preflight OPTIONS pass first)
+# Rate limiting
 app.add_middleware(SlowAPIMiddleware)
 
-# 3. GZip compression for large responses (threshold: 1 KB)
+# GZip compression for large responses (threshold: 1 KB)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
-# 4. Security headers — injected on every response
+# Security headers — injected on every response
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
@@ -123,7 +120,7 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
-# 5. Request body size limit — reject payloads larger than MAX_UPLOAD_SIZE_MB
+# Request body size limit — reject payloads larger than MAX_UPLOAD_SIZE_MB
 @app.middleware("http")
 async def limit_upload_size(request: Request, call_next):
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
@@ -136,11 +133,23 @@ async def limit_upload_size(request: Request, call_next):
                     "error": "Payload Too Large",
                     "detail": (
                         f"Request body must not exceed "
-                        f"{settings.MAX_UPLOAD_SIZE_MB} MB."
+                        f"{settings.MAX_UPLOAD_SIZE_MB} MB. "
+                        f"Upload images with the image button rather than pasting them."
                     ),
                 },
             )
     return await call_next(request)
+
+
+# CORS — registered LAST so it is the OUTERMOST middleware and every response
+# (including 413s from limit_upload_size and 5xx/429s) carries CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+)
 
 
 # ── Routers ────────────────────────────────────────────────────────────────────

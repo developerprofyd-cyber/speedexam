@@ -27,8 +27,10 @@ class Settings(BaseSettings):
         "http://localhost:3000,http://127.0.0.1:3000"
     )
 
-    # Maximum allowed request body size in megabytes (0 = disabled)
-    MAX_UPLOAD_SIZE_MB: int = 10
+    # Maximum allowed request body size in megabytes (0 = disabled).
+    # Quiz/blog images are uploaded via multipart endpoints (and downscaled in the
+    # browser first), so bodies stay small — this is headroom for raw fallbacks.
+    MAX_UPLOAD_SIZE_MB: int = 25
 
     # Rate limit applied globally: "<count> per <period>"
     # e.g. "60/minute", "200/hour"
