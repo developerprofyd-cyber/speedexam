@@ -9,9 +9,11 @@ from io import BytesIO, StringIO
 import csv
 import re
 from app.models.user import UserCreate
-from app.core.security import hash_password
+from app.core.security import hash_password, viewer_is_admin
 from app.core.schooling import normalize_school_level, schooling_options
 from app.services.scoring import is_correct_answer
+from app.services.results_visibility import results_visible, redact_result
+from fastapi import Depends
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
 from reportlab.lib.styles import ParagraphStyle
@@ -52,7 +54,7 @@ def _count_correct_wrong(answers, questions):
     return correct, wrong
 
 
-async def _build_student_result_rows(student_id: str):
+async def _build_student_result_rows(student_id: str, is_admin: bool = True):
     results = []
     student = await db.users.find_one({"student_id": student_id})
     student_name = student.get("name") if student else None
@@ -61,6 +63,8 @@ async def _build_student_result_rows(student_id: str):
         quiz = await db.quizzes.find_one(
             {"_id": ObjectId(submission["quiz_id"])}
         )
+        if not is_admin and not results_visible(quiz):
+            continue  # results still hidden — omit from the student's export
         correct, wrong = _count_correct_wrong(
             submission.get("answers", []),
             quiz.get("questions", []) if quiz else []
@@ -547,16 +551,22 @@ async def student_dashboard(student_id: str):
 
 
 @router.get("/results/{student_id}")
-async def student_results(student_id: str):
+async def student_results(student_id: str, is_admin: bool = Depends(viewer_is_admin)):
 
     results = []
+    quiz_cache: dict = {}
 
     async for submission in db.submissions.find(
         {"student_id": student_id}
     ):
         submission["_id"] = str(submission["_id"])
-        quiz = await db.quizzes.find_one({"_id": ObjectId(submission["quiz_id"])})
+        qid = submission["quiz_id"]
+        if qid not in quiz_cache:
+            quiz_cache[qid] = await db.quizzes.find_one({"_id": ObjectId(qid)})
+        quiz = quiz_cache[qid]
         submission["quiz_title"] = quiz.get("title") if quiz else None
+        if not is_admin:
+            redact_result(submission, quiz)
         results.append(submission)
 
     return results
@@ -565,7 +575,8 @@ async def student_results(student_id: str):
 @router.get("/results/{student_id}/export")
 async def export_student_results(
     student_id: str,
-    format: str = "csv"
+    format: str = "csv",
+    is_admin: bool = Depends(viewer_is_admin),
 ):
     student = await db.users.find_one({"student_id": student_id})
     if not student:
@@ -574,7 +585,7 @@ async def export_student_results(
             detail="Student not found"
         )
 
-    rows = await _build_student_result_rows(student_id)
+    rows = await _build_student_result_rows(student_id, is_admin=is_admin)
     if not rows:
         raise HTTPException(
             status_code=404,
@@ -628,7 +639,8 @@ async def export_student_results(
 @router.get("/{student_id}/certificate/{quiz_id}")
 async def generate_certificate(
     student_id: str,
-    quiz_id: str
+    quiz_id: str,
+    is_admin: bool = Depends(viewer_is_admin),
 ):
     student = await db.users.find_one({"student_id": student_id})
     if not student:
@@ -648,6 +660,12 @@ async def generate_certificate(
         raise HTTPException(
             status_code=404,
             detail="Quiz not found"
+        )
+
+    if not is_admin and not results_visible(quiz):
+        raise HTTPException(
+            status_code=403,
+            detail="Results for this quiz have not been released yet."
         )
 
     submission = await db.submissions.find_one(
@@ -678,8 +696,17 @@ async def generate_certificate(
 @router.get("/quiz-results/{quiz_id}/export")
 async def export_quiz_results(
     quiz_id: str,
-    format: str = "csv"
+    format: str = "csv",
+    is_admin: bool = Depends(viewer_is_admin),
 ):
+    if not is_admin:
+        quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)}) if ObjectId.is_valid(quiz_id) else None
+        if not results_visible(quiz):
+            raise HTTPException(
+                status_code=403,
+                detail="Results for this quiz have not been released yet."
+            )
+
     rows = await _build_quiz_result_rows(quiz_id)
     if not rows:
         raise HTTPException(

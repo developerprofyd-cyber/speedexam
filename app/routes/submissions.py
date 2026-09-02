@@ -1,7 +1,9 @@
 from datetime import datetime
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from app.core.security import viewer_is_admin
 from app.database.mongodb import db
+from app.services.results_visibility import results_visible
 
 from app.models.submission import (
     SubmissionCreate
@@ -20,7 +22,7 @@ router = APIRouter(
 
 
 @router.post("/submit")
-async def submit_quiz(submission: SubmissionCreate):
+async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(viewer_is_admin)):
     if not ObjectId.is_valid(submission.quiz_id):
         raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
 
@@ -73,9 +75,20 @@ async def submit_quiz(submission: SubmissionCreate):
     # same quiz collapse into a single regen (see ranking_scheduler).
     schedule_ranking_regen(submission.quiz_id)
 
-    return {
+    response = {
         "message": "Quiz submitted successfully",
         "submission_id": str(insert_result.inserted_id),
-        "score": result["score"],
-        "percentage": result["percentage"]
     }
+
+    if is_admin or results_visible(quiz):
+        response["score"] = result["score"]
+        response["percentage"] = result["percentage"]
+    else:
+        response["results_pending"] = True
+        response["results_release_at"] = quiz.get("results_release_at")
+        response["message"] = (
+            "Quiz submitted successfully. Your results will be available once "
+            "your administrator releases them."
+        )
+
+    return response

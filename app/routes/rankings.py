@@ -1,8 +1,22 @@
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from bson import ObjectId
 from app.core.cache import cache_get_json, cache_set_json
+from app.core.security import viewer_is_admin
 from app.database.mongodb import db
 from app.services.ranking import generate_rankings
+from app.services.results_visibility import results_visible
+
+
+async def _rankings_hidden(quiz_id: str, is_admin: bool) -> bool:
+    """True when this quiz's rankings must stay hidden from the caller."""
+    if is_admin:
+        return False
+    quiz = (
+        await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+        if ObjectId.is_valid(quiz_id)
+        else None
+    )
+    return not results_visible(quiz)
 
 router = APIRouter(
     prefix="/rankings",
@@ -42,41 +56,53 @@ async def _get_scope_rankings(
 # ─── Per-Quiz Rankings ────────────────────────────────────────────────────────
 
 @router.get("/{quiz_id}/global")
-async def global_rankings(quiz_id: str):
+async def global_rankings(quiz_id: str, is_admin: bool = Depends(viewer_is_admin)):
     """All students ranked globally for this quiz."""
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "global")
 
 
 @router.get("/{quiz_id}/country/{country}")
-async def country_rankings(quiz_id: str, country: str):
+async def country_rankings(quiz_id: str, country: str, is_admin: bool = Depends(viewer_is_admin)):
     """Rankings within a specific country for this quiz."""
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "country", country)
 
 
 @router.get("/{quiz_id}/state/{state}")
-async def state_rankings(quiz_id: str, state: str):
+async def state_rankings(quiz_id: str, state: str, is_admin: bool = Depends(viewer_is_admin)):
     """Rankings within a specific state/province for this quiz."""
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "state", state)
 
 
 @router.get("/{quiz_id}/school/{org_id}")
-async def school_rankings(quiz_id: str, org_id: str):
+async def school_rankings(quiz_id: str, org_id: str, is_admin: bool = Depends(viewer_is_admin)):
     """Rankings within a specific school/organization for this quiz."""
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "school", org_id)
 
 
 @router.get("/{quiz_id}/year-group/{year_group}")
-async def year_group_rankings(quiz_id: str, year_group: str):
+async def year_group_rankings(quiz_id: str, year_group: str, is_admin: bool = Depends(viewer_is_admin)):
     """Rankings within a specific year group/grade for this quiz."""
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "year_group", year_group)
 
 
 @router.get("/{quiz_id}")
-async def quiz_leaderboard(quiz_id: str):
+async def quiz_leaderboard(quiz_id: str, is_admin: bool = Depends(viewer_is_admin)):
     """
     Default leaderboard for a quiz — returns global scope.
     Kept for backwards compatibility with existing frontend calls.
     """
+    if await _rankings_hidden(quiz_id, is_admin):
+        return []
     return await _get_scope_rankings(quiz_id, "global")
 
 
@@ -169,18 +195,29 @@ async def regenerate_rankings(quiz_id: str):
 @router.get("/student/{student_id}")
 async def student_rankings(
     student_id: str,
-    quiz_id: str = Query(None, description="Filter to a specific quiz")
+    quiz_id: str = Query(None, description="Filter to a specific quiz"),
+    is_admin: bool = Depends(viewer_is_admin),
 ):
     """
     All ranking positions for a student across all scopes.
     Optionally filter to a specific quiz.
+    Ranking rows for quizzes whose results are still hidden are omitted
+    for non-admin callers.
     """
     query: dict = {"student_id": student_id}
     if quiz_id:
         query["quiz_id"] = quiz_id
 
+    visible_cache: dict = {}
     results = []
     async for doc in db.rankings.find(query).sort("snapshot_at", -1):
+        if not is_admin:
+            qid = doc.get("quiz_id")
+            if qid not in visible_cache:
+                q = await db.quizzes.find_one({"_id": ObjectId(qid)}) if ObjectId.is_valid(str(qid)) else None
+                visible_cache[qid] = results_visible(q)
+            if not visible_cache[qid]:
+                continue
         results.append(_serialize(doc))
 
     return results

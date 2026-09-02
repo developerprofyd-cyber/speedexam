@@ -6,6 +6,7 @@ from app.database.mongodb import db
 from app.models.quiz_attempt import StartAttempt, ProgressUpdate
 from app.services.scoring import calculate_score
 from app.services.ranking_scheduler import schedule_ranking_regen
+from app.services.results_visibility import results_visible
 
 router = APIRouter(
     prefix="/quiz-attempts",
@@ -167,12 +168,18 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
 
     schedule_ranking_regen(attempt["quiz_id"])
 
-    return {
+    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])})
+    out = {
         "auto_submitted": True,
         "submission_id": str(insert_result.inserted_id),
-        "score": result["score"],
-        "percentage": result["percentage"]
     }
+    if results_visible(quiz):
+        out["score"] = result["score"]
+        out["percentage"] = result["percentage"]
+    else:
+        out["results_pending"] = True
+        out["results_release_at"] = quiz.get("results_release_at") if quiz else None
+    return out
 
 
 # ─── Route helpers ────────────────────────────────────────────────────────────
@@ -475,9 +482,19 @@ async def submit_attempt(attempt_id: str):
 
     schedule_ranking_regen(attempt["quiz_id"])
 
-    return {
+    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])})
+    out = {
         "message": "Quiz submitted successfully",
         "submission_id": str(insert_result.inserted_id),
-        "score": result["score"],
-        "percentage": result["percentage"]
     }
+    if results_visible(quiz):
+        out["score"] = result["score"]
+        out["percentage"] = result["percentage"]
+    else:
+        out["results_pending"] = True
+        out["results_release_at"] = quiz.get("results_release_at")
+        out["message"] = (
+            "Quiz submitted successfully. Results will be available once your "
+            "administrator releases them."
+        )
+    return out

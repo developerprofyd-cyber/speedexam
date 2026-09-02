@@ -8,7 +8,10 @@ from fastapi.responses import StreamingResponse
 
 from app.core.security import get_current_org
 from app.database.mongodb import db
+from app.models.organization import OrgStudentCreate
 from app.services.scoring import is_correct_answer
+from app.services.student_accounts import create_pending_student
+from app.services.results_visibility import results_visible
 
 # PDF / Excel imports (already used in student.py)
 from reportlab.lib import colors
@@ -46,6 +49,29 @@ async def _assert_student_belongs_to_org(student_id: str, org_id: str):
 def _serialize(doc: dict) -> dict:
     doc["_id"] = str(doc["_id"])
     return doc
+
+
+async def _quiz_visibility_map(quiz_ids) -> dict:
+    """
+    Maps each quiz_id → {"visible": bool, "release_at": str|None}.
+    Organizations never see results for a quiz an admin has not released.
+    """
+    out: dict = {}
+    for qid in set(quiz_ids):
+        quiz = (
+            await db.quizzes.find_one(
+                {"_id": ObjectId(qid)},
+                {"results_released": 1, "results_release_at": 1, "title": 1},
+            )
+            if ObjectId.is_valid(str(qid))
+            else None
+        )
+        out[qid] = {
+            "visible": results_visible(quiz, "organization"),
+            "release_at": quiz.get("results_release_at") if quiz else None,
+            "title": quiz.get("title") if quiz else None,
+        }
+    return out
 
 
 def _count_correct_wrong(answers: list, questions: list):
@@ -86,14 +112,19 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
     ).to_list(length=None)
 
     total_attempts = len(submissions)
+
+    # Score-bearing stats only count quizzes whose results the admin has released.
+    vis_map = await _quiz_visibility_map(s.get("quiz_id") for s in submissions)
+    visible_subs = [s for s in submissions if vis_map.get(s.get("quiz_id"), {}).get("visible")]
+
     avg_score = (
-        round(sum(s.get("score", 0) for s in submissions) / total_attempts, 2)
-        if total_attempts > 0 else 0
+        round(sum(s.get("score", 0) for s in visible_subs) / len(visible_subs), 2)
+        if visible_subs else 0
     )
 
-    # Top 3 performers — aggregate score per student
+    # Top 3 performers — aggregate score per student (released quizzes only)
     score_map: dict[str, float] = {}
-    for sub in submissions:
+    for sub in visible_subs:
         sid = sub["student_id"]
         score_map[sid] = score_map.get(sid, 0) + sub.get("score", 0)
 
@@ -110,13 +141,24 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
                 "total_score": score_map[sid]
             })
 
+    pending_results = sorted(
+        {
+            (v["title"] or qid, v["release_at"])
+            for qid, v in vis_map.items()
+            if not v["visible"]
+        }
+    )
+
     return {
         "organization_id": org_id,
         "organization_name": org.get("organization_name"),
         "total_students": total_students,
         "total_attempts": total_attempts,
         "average_score": avg_score,
-        "top_performers": top_students
+        "top_performers": top_students,
+        "pending_results": [
+            {"quiz_title": t, "release_at": r} for (t, r) in pending_results
+        ],
     }
 
 
@@ -142,9 +184,42 @@ async def org_students(
         student = _serialize(student)
         # Remove sensitive field
         student.pop("password", None)
+        student.pop("otp", None)
         students.append(student)
 
     return students
+
+
+@router.post("/students", status_code=201)
+async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_current_org)):
+    """
+    Add one student manually (all fields). The student verifies their email
+    (OTP) on first login. An OTP email is sent now.
+    """
+    email = payload.email.strip().lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="A user with this email already exists")
+
+    doc = await create_pending_student(
+        first_name=payload.first_name.strip(),
+        last_name=payload.last_name.strip(),
+        email=email,
+        password=payload.password,
+        year_group=payload.year_group,
+        country=payload.country,
+        state=payload.state,
+        phone=payload.phone,
+        organization_id=_org_id_from_token(org),
+        organization_name=org.get("organization_name"),
+        send_email=True,
+    )
+    return {
+        "message": "Student added — they'll verify their email on first login.",
+        "student_id": doc["student_id"],
+        "email": doc["email"],
+        "name": doc["name"],
+        "year_group": doc["year_group"],
+    }
 
 
 @router.get("/students/{student_id}")
@@ -163,12 +238,16 @@ async def org_student_detail(
         {"student_id": student_id}
     ).to_list(length=None)
 
-    total_score = sum(s.get("score", 0) for s in submissions)
-    avg_score = round(total_score / len(submissions), 2) if submissions else 0
+    vis_map = await _quiz_visibility_map(s.get("quiz_id") for s in submissions)
+    visible_subs = [s for s in submissions if vis_map.get(s.get("quiz_id"), {}).get("visible")]
+
+    total_score = sum(s.get("score", 0) for s in visible_subs)
+    avg_score = round(total_score / len(visible_subs), 2) if visible_subs else 0
 
     student["total_submissions"] = len(submissions)
     student["total_score"] = total_score
     student["average_score"] = avg_score
+    student["pending_results"] = len(submissions) - len(visible_subs)
 
     return student
 
@@ -204,11 +283,15 @@ async def org_results(
     if quiz_id:
         sub_query["quiz_id"] = quiz_id
 
+    raw_subs = await db.submissions.find(sub_query).to_list(length=None)
+    vis_map = await _quiz_visibility_map(s.get("quiz_id") for s in raw_subs)
+
     results = []
-    async for sub in db.submissions.find(sub_query):
+    for sub in raw_subs:
         sub = _serialize(sub)
         student = student_map.get(sub["student_id"], {})
-        quiz = await db.quizzes.find_one({"_id": ObjectId(sub["quiz_id"])}) if ObjectId.is_valid(sub.get("quiz_id", "")) else None
+        vis = vis_map.get(sub.get("quiz_id"), {"visible": True, "release_at": None, "title": None})
+        visible = vis["visible"]
 
         results.append({
             "submission_id": sub["_id"],
@@ -216,16 +299,57 @@ async def org_results(
             "student_name": student.get("name"),
             "year_group": student.get("year_group"),
             "quiz_id": sub["quiz_id"],
-            "quiz_title": quiz.get("title") if quiz else None,
-            "score": sub.get("score", 0),
-            "percentage": sub.get("percentage", 0),
+            "quiz_title": vis.get("title"),
+            "score": sub.get("score", 0) if visible else None,
+            "percentage": sub.get("percentage", 0) if visible else None,
             "time_taken": sub.get("time_taken", 0),
             "warnings": sub.get("warnings", 0),
-            "rank": sub.get("rank"),
+            "rank": sub.get("rank") if visible else None,
+            "results_pending": not visible,
+            "results_release_at": None if visible else vis.get("release_at"),
             "submitted_at": sub.get("submitted_at")
         })
 
     return results
+
+
+@router.get("/results/pending")
+async def org_pending_results(org: dict = Depends(get_current_org)):
+    """
+    Quizzes this org's students have submitted to but whose results the admin
+    has not released yet. Powers the 'results pending' countdown cards.
+    """
+    org_id = _org_id_from_token(org)
+    students = await db.users.find(
+        {"role": "student", "organization_id": org_id}
+    ).to_list(length=None)
+    student_ids = [s["student_id"] for s in students]
+    if not student_ids:
+        return []
+
+    attempted = await db.submissions.distinct(
+        "quiz_id", {"student_id": {"$in": student_ids}}
+    )
+    vis_map = await _quiz_visibility_map(attempted)
+
+    pending = []
+    for qid, v in vis_map.items():
+        if v["visible"]:
+            continue
+        submitted = await db.submissions.count_documents({
+            "student_id": {"$in": student_ids},
+            "quiz_id": qid,
+        })
+        pending.append({
+            "quiz_id": qid,
+            "quiz_title": v["title"],
+            "release_at": v["release_at"],            # None → awaiting manual release
+            "scheduled": v["release_at"] is not None,
+            "submissions": submitted,
+        })
+
+    pending.sort(key=lambda p: (p["release_at"] is None, p["release_at"] or ""))
+    return pending
 
 
 # ─── Rankings ─────────────────────────────────────────────────────────────────
@@ -256,6 +380,13 @@ async def org_rankings(
         sub_query["quiz_id"] = quiz_id
 
     submissions = await db.submissions.find(sub_query).to_list(length=None)
+
+    # Drop submissions whose quiz results the admin has not released yet.
+    vis_map = await _quiz_visibility_map(s.get("quiz_id") for s in submissions)
+    submissions = [
+        s for s in submissions
+        if vis_map.get(s.get("quiz_id"), {}).get("visible")
+    ]
 
     # Sort: score DESC, time_taken ASC, submitted_at ASC
     submissions.sort(key=lambda s: (
@@ -307,6 +438,12 @@ async def org_top_performers(
     sub_query: dict = {"student_id": {"$in": student_ids}}
     if quiz_id:
         sub_query["quiz_id"] = quiz_id
+
+    # Restrict to quizzes whose results have been released.
+    attempted_quiz_ids = await db.submissions.distinct("quiz_id", sub_query)
+    vis_map = await _quiz_visibility_map(attempted_quiz_ids)
+    visible_quiz_ids = [q for q in attempted_quiz_ids if vis_map.get(q, {}).get("visible")]
+    sub_query["quiz_id"] = {"$in": visible_quiz_ids}
 
     # Aggregate scores per student
     pipeline = [
@@ -363,6 +500,12 @@ async def org_student_certificate(
     if not quiz:
         raise HTTPException(status_code=404, detail="Quiz not found")
 
+    if not results_visible(quiz, "organization"):
+        raise HTTPException(
+            status_code=403,
+            detail="Results for this quiz have not been released to organizations yet."
+        )
+
     submission = await db.submissions.find_one(
         {"student_id": student_id, "quiz_id": quiz_id}
     )
@@ -409,15 +552,20 @@ async def org_export_report(
     if quiz_id:
         sub_query["quiz_id"] = quiz_id
 
+    raw_subs = await db.submissions.find(sub_query).to_list(length=None)
+    vis_map = await _quiz_visibility_map(s.get("quiz_id") for s in raw_subs)
+
     rows = []
-    async for sub in db.submissions.find(sub_query):
+    for sub in raw_subs:
+        # Skip quizzes whose results the admin has not released yet.
+        if not vis_map.get(sub.get("quiz_id"), {}).get("visible"):
+            continue
         student = student_map.get(sub["student_id"], {})
-        quiz = await db.quizzes.find_one({"_id": ObjectId(sub["quiz_id"])}) if ObjectId.is_valid(sub.get("quiz_id", "")) else None
         rows.append({
             "student_id": sub["student_id"],
             "student_name": student.get("name"),
             "year_group": student.get("year_group"),
-            "quiz_title": quiz.get("title") if quiz else None,
+            "quiz_title": vis_map.get(sub.get("quiz_id"), {}).get("title"),
             "score": sub.get("score", 0),
             "percentage": sub.get("percentage", 0),
             "time_taken": sub.get("time_taken", 0),
@@ -426,7 +574,7 @@ async def org_export_report(
         })
 
     if not rows:
-        raise HTTPException(status_code=404, detail="No results found to export")
+        raise HTTPException(status_code=404, detail="No released results found to export")
 
     org_name = (org.get("organization_name") or "org").replace(" ", "_")
     filename = f"{org_name}_results.{format}"

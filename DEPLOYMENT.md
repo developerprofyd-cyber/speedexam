@@ -107,7 +107,7 @@ pm2 save
 ```
 
 After that the GitHub Action's `pm2 reload questx-backend` does zero-downtime
-worker reloads on every push.
+reloads on every push.
 
 ### Option B — systemd
 

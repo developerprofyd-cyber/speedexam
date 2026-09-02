@@ -7,12 +7,19 @@ from uuid import uuid4
 
 from bson import ObjectId
 from datetime import datetime
-from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
+from app.core.security import get_current_admin
 from app.core.storage import upload_file_to_storage
 from app.database.mongodb import db
-from app.models.quiz import QuizCreate, CreateQuizResponse
+from app.models.quiz import (
+    QuizCreate,
+    CreateQuizResponse,
+    ResultsVisibilityUpdate,
+    ResultsVisibilityBulkUpdate,
+)
 from app.models.quiz_assignment import QuizAssignmentCreate
+from app.services.results_visibility import results_meta
 
 router = APIRouter(
     prefix="/quizzes",
@@ -113,6 +120,10 @@ async def create_quiz(quiz: QuizCreate):
     quiz_data = quiz.model_dump()
     _process_question_images(quiz_data)
     quiz_data["created_at"] = datetime.utcnow()
+    # Results are hidden from students / orgs until an admin releases them.
+    quiz_data["results_released"] = False
+    quiz_data["results_release_at"] = None
+    quiz_data["results_audience"] = "both"
 
     result = await db.quizzes.insert_one(quiz_data)
 
@@ -290,6 +301,85 @@ async def update_quiz(
     return {
         "message": "Quiz Updated"
     }
+def _visibility_mode(meta: dict) -> str:
+    if meta["results_released"]:
+        return "released"
+    if meta["results_release_at"]:
+        return "scheduled"
+    return "hidden"
+
+
+def _visibility_update_doc(payload: ResultsVisibilityUpdate) -> dict:
+    if payload.mode == "released":
+        doc = {"results_released": True, "results_release_at": None}
+    elif payload.mode == "scheduled":
+        doc = {"results_released": False, "results_release_at": payload.release_at}
+    else:  # hidden
+        doc = {"results_released": False, "results_release_at": None}
+    doc["results_audience"] = payload.audience
+    return doc
+
+
+@router.patch("/results-visibility/bulk")
+async def set_results_visibility_bulk(
+    payload: ResultsVisibilityBulkUpdate,
+    admin=Depends(get_current_admin),
+):
+    """
+    Admin: apply one results-visibility policy to many quizzes at once.
+    Pass `quiz_ids` to target a subset, or omit it to apply to every quiz.
+    """
+    update = _visibility_update_doc(payload)
+
+    query: dict = {}
+    if payload.quiz_ids is not None:
+        oids = [ObjectId(q) for q in payload.quiz_ids if ObjectId.is_valid(q)]
+        query = {"_id": {"$in": oids}}
+
+    result = await db.quizzes.update_many(query, {"$set": update})
+    return {
+        "message": f"Results visibility updated for {result.modified_count} quiz(zes)",
+        "mode": payload.mode,
+        "audience": payload.audience,
+        "matched": result.matched_count,
+        "modified": result.modified_count,
+    }
+
+
+@router.get("/{quiz_id}/results-visibility")
+async def get_results_visibility(quiz_id: str, admin=Depends(get_current_admin)):
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    meta = results_meta(quiz)
+    return {"mode": _visibility_mode(meta), **meta}
+
+
+@router.patch("/{quiz_id}/results-visibility")
+async def set_results_visibility(
+    quiz_id: str,
+    payload: ResultsVisibilityUpdate,
+    admin=Depends(get_current_admin),
+):
+    """Admin: hide, release now, or schedule the release of a quiz's results."""
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    update = _visibility_update_doc(payload)
+    await db.quizzes.update_one({"_id": ObjectId(quiz_id)}, {"$set": update})
+    return {
+        "message": "Results visibility updated",
+        "mode": payload.mode,
+        **results_meta({**quiz, **update}),
+    }
+
+
 @router.delete("/{quiz_id}")
 async def delete_quiz(
     quiz_id: str

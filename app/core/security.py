@@ -13,6 +13,7 @@ pwd_context = CryptContext(
 )
 
 bearer_scheme = HTTPBearer()
+bearer_optional = HTTPBearer(auto_error=False)
 
 
 def hash_password(password: str):
@@ -138,3 +139,24 @@ def get_current_user(
     Use when an endpoint is accessible to multiple roles.
     """
     return _decode_token(credentials)
+
+
+def viewer_is_admin(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_optional)
+) -> bool:
+    """
+    Non-enforcing dependency: True only when a valid admin token is present.
+    Used by student/org-facing endpoints that must reveal full data to an
+    admin while redacting it for everyone else. Never raises.
+    """
+    if not credentials:
+        return False
+    try:
+        payload = jwt.decode(
+            credentials.credentials,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+    except JWTError:
+        return False
+    return payload.get("role") == "admin"

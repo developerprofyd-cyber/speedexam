@@ -1,0 +1,109 @@
+"""
+Shared helpers for creating student accounts and running the email-verification
+(OTP) flow. Used by self-registration, the organization portal and login.
+"""
+
+import asyncio
+import random
+from datetime import datetime, timedelta
+from uuid import uuid4
+
+from app.core.email import send_otp_email
+from app.core.security import hash_password
+from app.database.mongodb import db
+
+OTP_TTL_MINUTES = 10
+
+
+def _new_otp() -> tuple[str, datetime]:
+    return f"{random.randint(1000, 9999)}", datetime.utcnow() + timedelta(minutes=OTP_TTL_MINUTES)
+
+
+async def send_otp(user: dict) -> str:
+    """Generate a fresh OTP for `user`, store it, and email it (best-effort)."""
+    otp, expiry = _new_otp()
+    await db.users.update_one(
+        {"_id": user["_id"]},
+        {"$set": {"otp": otp, "otp_expiry": expiry}},
+    )
+    name = user.get("name") or f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
+    try:
+        await asyncio.to_thread(send_otp_email, user["email"], otp, name or "there")
+    except Exception as exc:  # pragma: no cover - email failure must not break the flow
+        print(f"[EMAIL ERROR] {user.get('email')}: {exc}")
+    return otp
+
+
+async def create_pending_student(
+    *,
+    first_name: str,
+    last_name: str,
+    email: str,
+    password: str,
+    year_group: str,
+    country: str | None = None,
+    state: str | None = None,
+    phone: str | None = None,
+    organization_id: str | None = None,
+    organization_name: str | None = None,
+    send_email: bool = True,
+) -> dict:
+    """
+    Create an unverified student. They must verify their email (OTP) before
+    they can log in. Returns the inserted document (with `_id`).
+    """
+    email = email.strip().lower()
+    student_type = "organization" if organization_id else "solo"
+    otp, expiry = _new_otp()
+
+    doc = {
+        "student_id": str(uuid4()),
+        "first_name": first_name,
+        "last_name": last_name,
+        "name": f"{first_name} {last_name}".strip(),
+        "email": email,
+        "password": hash_password(password),
+        "role": "student",
+        "student_type": student_type,
+        "year_group": year_group,
+        "country": country,
+        "state": state,
+        "phone": phone,
+        "organization_id": organization_id,
+        "organization_name": organization_name,
+        "status": "pending",
+        "is_verified": False,
+        "otp": otp,
+        "otp_expiry": expiry,
+        "created_at": datetime.utcnow(),
+    }
+    result = await db.users.insert_one(doc)
+    doc["_id"] = result.inserted_id
+
+    if send_email:
+        name = doc["name"]
+        try:
+            await asyncio.to_thread(send_otp_email, email, otp, name or "there")
+        except Exception as exc:  # pragma: no cover
+            print(f"[EMAIL ERROR] {email}: {exc}")
+
+    return doc
+
+
+def student_public(user: dict) -> dict:
+    """The `student` object returned by the login / verify endpoints."""
+    return {
+        "id": str(user["_id"]),
+        "student_id": user["student_id"],
+        "first_name": user.get("first_name"),
+        "last_name": user.get("last_name"),
+        "name": user.get("name"),
+        "email": user["email"],
+        "student_type": user.get("student_type", "solo"),
+        "year_group": user.get("year_group"),
+        "country": user.get("country"),
+        "state": user.get("state"),
+        "organization_id": user.get("organization_id"),
+        "organization_name": user.get("organization_name"),
+        "status": user.get("status", "active"),
+    }

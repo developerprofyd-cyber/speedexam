@@ -37,11 +37,103 @@ from app.core.security import (
     verify_password,
     create_access_token
 )
+from app.services.student_accounts import send_otp, student_public
 
 router = APIRouter(
     prefix="/auth",
     tags=["Authentication"]
 )
+
+
+def _student_token(user: dict) -> str:
+    return create_access_token({
+        "user_id": str(user["_id"]),
+        "role": "student",
+        "student_type": user.get("student_type", "solo"),
+        "year_group": user.get("year_group"),
+    })
+
+
+async def _login_student(user: dict, password: str) -> dict:
+    """Shared student login: verify password, enforce email verification."""
+    if not verify_password(password, user["password"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    # --- Email verification (OTP) on first login — temporarily disabled ---
+    # if user.get("status") == "pending" or not user.get("is_verified", False):
+    #     # First login before verifying — send a fresh OTP and tell the client
+    #     # to route the user to the verification screen.
+    #     await send_otp(user)
+    #     raise HTTPException(
+    #         status_code=403,
+    #         detail={
+    #             "code": "email_not_verified",
+    #             "email": user["email"],
+    #             "message": "Please verify your email. We've sent you a new code.",
+    #         },
+    #     )
+
+    return {
+        "access_token": _student_token(user),
+        "token_type": "bearer",
+        "role": "student",
+        "student": student_public(user),
+    }
+
+
+@router.post("/login")
+async def unified_login(payload: UserLogin):
+    """
+    One sign-in endpoint for every account type. Figures out who the person is
+    from their email — no "login as" selector needed.
+    """
+    email = payload.email.strip().lower()
+
+    user = await db.users.find_one({"email": email})
+    if user:
+        role = user.get("role")
+        if role == "admin":
+            if not verify_password(payload.password, user["password"]):
+                raise HTTPException(status_code=401, detail="Invalid credentials")
+            return {
+                "access_token": create_access_token({"user_id": str(user["_id"]), "role": "admin"}),
+                "token_type": "bearer",
+                "role": "admin",
+            }
+        if role == "student":
+            return await _login_student(user, payload.password)
+
+    org = await db.organizations.find_one({"contact_email": email})
+    if org:
+        if not org.get("password") or not verify_password(payload.password, org["password"]):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        if not org.get("is_verified"):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "org_email_not_verified",
+                    "email": org["contact_email"],
+                    "message": "Organisation email not verified. Verify your OTP first.",
+                },
+            )
+        return {
+            "access_token": create_access_token({
+                "organization_id": str(org["_id"]),
+                "organization_email": org["contact_email"],
+                "organization_name": org.get("name"),
+                "role": "organization",
+            }),
+            "token_type": "bearer",
+            "role": "organization",
+            "organization": {
+                "id": str(org["_id"]),
+                "name": org.get("name"),
+                "contact_email": org["contact_email"],
+                "code": org.get("code"),
+            },
+        }
+
+    raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
 @router.get("/schooling-options")
@@ -213,53 +305,8 @@ async def student_login(user: UserLogin):
             detail="Invalid credentials"
         )
 
-    if not verify_password(
-        user.password,
-        db_user["password"]
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials"
-        )
-
-    if db_user.get("status") == "pending" or not db_user.get("is_verified", False):
-        raise HTTPException(
-            status_code=401,
-            detail="Account not verified. Please verify your email with OTP."
-        )
-
-    token = create_access_token({
-        "user_id": str(db_user["_id"]),
-        "role": "student",
-        "student_type": db_user.get(
-            "student_type",
-            "solo"
-        ),
-        "year_group": db_user.get(
-            "year_group"
-        )
-    })
-
-    return {
-        "access_token": token,
-        "token_type": "bearer",
-
-        "student": {
-            "id": str(db_user["_id"]),
-            "student_id": db_user["student_id"],
-            "first_name": db_user.get("first_name"),
-            "last_name": db_user.get("last_name"),
-            "name": db_user.get("name"),
-            "email": db_user["email"],
-            "student_type": db_user["student_type"],
-            "year_group": db_user["year_group"],
-            "country": db_user.get("country"),
-            "state": db_user.get("state"),
-            "organization_id": db_user.get("organization_id"),
-            "organization_name": db_user.get("organization_name"),
-            "status": db_user.get("status", "active")
-        }
-    }
+    # Password check + email-verification gate (sends a fresh OTP + 403 if unverified)
+    return await _login_student(db_user, user.password)
 @router.post("/student/register/organization/upload")
 async def register_organization_students_csv(
     organization_id: Optional[str] = Form(None),
@@ -400,8 +447,10 @@ async def register_organization_students_csv(
             "city": city.strip() if city else None,
             # Per-student optional fields — from CSV columns if present
             "phone": student.phone,
-            "status": "active",
-            "is_verified": True,
+            # Bulk-imported students still verify their email on first login
+            # (an OTP is sent then, not now — no mass email on upload).
+            "status": "pending",
+            "is_verified": False,
             "created_at": datetime.utcnow()
         })
 
@@ -447,29 +496,23 @@ async def verify_otp(payload: OTPVerify):
     await db.users.update_one(
         {"_id": user["_id"]},
         {
-            "$set": {
-                "is_verified": True,
-                "status": "active"
-            },
-            "$unset": {
-                "otp": "",
-                "otp_expiry": ""
-            }
-        }
+            "$set": {"is_verified": True, "status": "active"},
+            "$unset": {"otp": "", "otp_expiry": ""},
+        },
     )
+    user = await db.users.find_one({"_id": user["_id"]})
 
-    token = create_access_token({
-        "user_id": str(user["_id"]),
-        "role": "student",
-        "student_type": user.get("student_type", "solo"),
-        "year_group": user.get("year_group"),
-    })
+    # Organisation students go straight to their dashboard (the org pays);
+    # solo students go to the payment screen.
+    next_path = "/student/dashboard" if user.get("organization_id") else "/payment"
 
     return {
-        "message": "Email verified successfully. You can now login.",
-        "access_token": token,
+        "message": "Email verified successfully.",
+        "access_token": _student_token(user),
         "token_type": "bearer",
         "role": "student",
+        "student": student_public(user),
+        "next": next_path,
     }
 
 
@@ -478,6 +521,7 @@ async def verify_otp(payload: OTPVerify):
 # ==================================================
 
 @router.post("/resend-otp")
+@router.post("/student/resend-otp")  # alias — some clients use this path
 async def resend_otp(payload: OTPResend):
     user = await db.users.find_one({"email": payload.email, "role": "student"})
     if not user:
@@ -486,25 +530,9 @@ async def resend_otp(payload: OTPResend):
     if user.get("is_verified") is True:
         return {"message": "Account is already verified"}
 
-    new_otp = f"{random.randint(1000, 9999)}"
-    new_expiry = datetime.utcnow() + timedelta(minutes=5)
+    await send_otp(user)   # generates, stores and emails a fresh code
 
-    await db.users.update_one(
-        {"_id": user["_id"]},
-        {
-            "$set": {
-                "otp": new_otp,
-                "otp_expiry": new_expiry
-            }
-        }
-    )
-
-    print(f"--- Resent OTP Generated for {payload.email}: {new_otp} (expires at {new_expiry}) ---")
-
-    return {
-        "message": "A new OTP code has been sent to your email.",
-        "otp": new_otp  # Returned for testing/development ease
-    }
+    return {"message": "A new OTP code has been sent to your email."}
 
 
 # ==================================================

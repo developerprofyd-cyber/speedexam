@@ -45,6 +45,10 @@ class QuizSettings(BaseModel):
     showQuestionPanel: bool = True
     showProgressBar: bool = True
 
+    # Question delivery — same quiz, per-student randomised order
+    shuffleQuestions: bool = False
+    shuffleOptions: bool = False
+
     # Timer behaviour
     autoSubmitOnTime: bool = True
 
@@ -91,6 +95,37 @@ class QuizCreate(BaseModel):
 class CreateQuizResponse(BaseModel):
     message: str
     quiz_id: str
+
+
+# ─── Results visibility ────────────────────────────────────────────────────────
+
+ResultsAudience = Literal["both", "student", "organization"]
+
+
+class ResultsVisibilityUpdate(BaseModel):
+    """
+    Admin control over when a quiz's results become visible, and to whom.
+      hidden    → nobody but admin sees scores / ranks
+      released  → visible now
+      scheduled → visible automatically once release_at passes
+
+    audience selects who the release reaches:
+      both | student | organization
+    """
+    mode: Literal["hidden", "released", "scheduled"]
+    release_at: Optional[str] = None   # ISO datetime, required when mode == "scheduled"
+    audience: ResultsAudience = "both"
+
+    @model_validator(mode="after")
+    def _check_release_at(self):
+        if self.mode == "scheduled" and not self.release_at:
+            raise ValueError("release_at is required when mode is 'scheduled'")
+        return self
+
+
+class ResultsVisibilityBulkUpdate(ResultsVisibilityUpdate):
+    """Apply one visibility policy to many quizzes (or all when quiz_ids is null)."""
+    quiz_ids: Optional[List[str]] = None
 
 class BulkStudentEntry(BaseModel):
     student_id: str
