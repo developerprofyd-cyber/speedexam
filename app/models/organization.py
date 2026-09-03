@@ -5,20 +5,28 @@ from app.core.schooling import normalize_country, normalize_school_level
 
 
 class OrgStudentCreate(BaseModel):
-    """A single student added manually from the organization portal."""
+    """
+    A single student added manually from the organization portal.
+    Only name / email / password are required — everything else is optional,
+    mirroring the solo student registration form.
+    """
     first_name: str
     last_name: str
     email: EmailStr
     password: str
-    year_group: str
+    year_group: Optional[str] = None
     country: Optional[str] = None
     state: Optional[str] = None
+    city: Optional[str] = None
     phone: Optional[str] = None
+    phone_number: Optional[str] = None
 
     @model_validator(mode="after")
     def _normalize(self):
-        self.country = normalize_country(self.country)
-        self.year_group = normalize_school_level(self.country, self.year_group)
+        if self.country:
+            self.country = normalize_country(self.country)
+        if self.country and self.year_group:
+            self.year_group = normalize_school_level(self.country, self.year_group)
         return self
 
     @property
