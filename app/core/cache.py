@@ -2,7 +2,7 @@
 Thin async Redis cache with graceful degradation.
 
 Behaviour:
-  * REDIS_URL blank            -> disabled, no client is ever created.
+  * REDIS_URL blankk           -> disabled, no client is ever created.
   * REDIS_URL set + reachable  -> caching, shared rate-limit store, shared lock.
   * REDIS_URL set + unreachable-> disabled after the first failure (circuit
     breaker), so requests never hang waiting on a dead Redis. `init_cache()`
