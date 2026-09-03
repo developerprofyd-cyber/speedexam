@@ -258,6 +258,12 @@ async def register_student(user: UserCreate):
         # location fields
         "country": user.country,
         "state": user.state,
+        "city": user.city,
+
+        # optional contact / scheduling fields
+        "phone_number": user.phone_number,
+        "date": user.date.isoformat() if user.date else None,
+        "time": user.time.isoformat() if user.time else None,
 
         # organization fields
         "organization_id": user.organization_id,
@@ -447,6 +453,7 @@ async def register_organization_students_csv(
             "city": city.strip() if city else None,
             # Per-student optional fields — from CSV columns if present
             "phone": student.phone,
+            "phone_number": student.phone_number,
             # Bulk-imported students still verify their email on first login
             # (an OTP is sent then, not now — no mass email on upload).
             "status": "pending",

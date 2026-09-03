@@ -1,3 +1,4 @@
+from datetime import date as DateType, time as TimeType
 from pydantic import BaseModel, EmailStr, model_validator
 from typing import Optional
 from app.core.schooling import normalize_country, normalize_school_level
@@ -8,6 +9,9 @@ class UserCreate(BaseModel):
     last_name: str
     email: EmailStr
     password: str
+    phone_number: Optional[str] = None
+    date: Optional[DateType] = None
+    time: Optional[TimeType] = None
 
     # solo | organization
     student_type: str
@@ -16,6 +20,7 @@ class UserCreate(BaseModel):
     year_group: str
     country: Optional[str] = None
     state: Optional[str] = None
+    city: Optional[str] = None
     organization_id: Optional[str] = None
     organization_name: Optional[str] = None
 
@@ -49,6 +54,7 @@ class BulkStudentEntry(BaseModel):
     last_name: str
     email: EmailStr
     password: str
+    phone_number: Optional[str] = None
     year_group: str
     country: Optional[str] = None
     state: Optional[str] = None
