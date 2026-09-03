@@ -49,14 +49,18 @@ async def create_pending_student(
     organization_id: str | None = None,
     organization_name: str | None = None,
     send_email: bool = True,
+    require_verification: bool = True,
 ) -> dict:
     """
-    Create an unverified student. They must verify their email (OTP) before
-    they can log in. Returns the inserted document (with `_id`).
+    Create a student account.
+
+    - require_verification=True (self-registration): account is `pending` /
+      unverified and an OTP email is sent — they verify on first login.
+    - require_verification=False (organization-added): account is `active` and
+      verified immediately; no OTP is generated or emailed.
     """
     email = email.strip().lower()
     student_type = "organization" if organization_id else "solo"
-    otp, expiry = _new_otp()
 
     doc = {
         "student_id": str(uuid4()),
@@ -75,19 +79,22 @@ async def create_pending_student(
         "phone_number": phone_number,
         "organization_id": organization_id,
         "organization_name": organization_name,
-        "status": "pending",
-        "is_verified": False,
-        "otp": otp,
-        "otp_expiry": expiry,
         "created_at": datetime.utcnow(),
     }
+
+    if require_verification:
+        otp, expiry = _new_otp()
+        doc.update({"status": "pending", "is_verified": False, "otp": otp, "otp_expiry": expiry})
+    else:
+        otp = None
+        doc.update({"status": "active", "is_verified": True})
+
     result = await db.users.insert_one(doc)
     doc["_id"] = result.inserted_id
 
-    if send_email:
-        name = doc["name"]
+    if send_email and require_verification and otp:
         try:
-            await asyncio.to_thread(send_otp_email, email, otp, name or "there")
+            await asyncio.to_thread(send_otp_email, email, otp, doc["name"] or "there")
         except Exception as exc:  # pragma: no cover
             print(f"[EMAIL ERROR] {email}: {exc}")
 

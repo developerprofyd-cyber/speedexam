@@ -455,10 +455,9 @@ async def register_organization_students_csv(
             # Per-student optional fields — from CSV columns if present
             "phone": student.phone,
             "phone_number": student.phone_number,
-            # Bulk-imported students still verify their email on first login
-            # (an OTP is sent then, not now — no mass email on upload).
-            "status": "pending",
-            "is_verified": False,
+            # Organization-added students are active immediately — no OTP.
+            "status": "active",
+            "is_verified": True,
             "created_at": datetime.utcnow()
         })
 

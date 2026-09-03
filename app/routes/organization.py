@@ -230,8 +230,8 @@ async def org_students(
 @router.post("/students", status_code=201)
 async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_current_org)):
     """
-    Add one student manually (all fields). Consumes one student licence.
-    The student gets a welcome email and verifies their email (OTP) on first login.
+    Add one student manually. Consumes one student licence. The student is
+    active immediately (no OTP) and gets a welcome email.
     """
     org_id = _org_id_from_token(org)
     email = payload.email.strip().lower()
@@ -253,7 +253,8 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
         phone_number=payload.phone_number,
         organization_id=org_id,
         organization_name=org.get("organization_name"),
-        send_email=True,
+        send_email=False,
+        require_verification=False,
     )
 
     # Welcome email (in addition to the OTP verification email)
@@ -270,7 +271,7 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
 
     seats = await _seat_status(org_id)
     return {
-        "message": "Student added — a welcome email has been sent.",
+        "message": "Student added — they can sign in right away.",
         "student_id": doc["student_id"],
         "email": doc["email"],
         "name": doc["name"],
