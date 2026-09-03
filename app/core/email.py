@@ -103,6 +103,70 @@ def send_email(to_email: str, subject: str, html_body: str):
         return False
 
 
+def _shell(title: str, inner: str) -> str:
+    return f"""
+        <div style="font-family: Arial, sans-serif; max-width: 540px; margin: auto;
+                    padding: 28px; background: #f7f7fb; border-radius: 14px;">
+            <h2 style="color: #4A1D8C; margin-top: 0;">{title}</h2>
+            {inner}
+            <hr style="border:none; border-top:1px solid #e2e2ea; margin:24px 0;">
+            <p style="color: #888; font-size: 13px;">— QuestX Team</p>
+        </div>
+    """
+
+
+def send_student_welcome_email(
+    to_email: str,
+    student_name: str,
+    organization_name: str | None = None,
+    login_url: str | None = None,
+):
+    """Sent when an organization adds a student to QuestX."""
+    org_line = (
+        f"<strong>{organization_name}</strong> has added you to QuestX."
+        if organization_name
+        else "You've been added to QuestX."
+    )
+    link = (
+        f'<p><a href="{login_url}" style="color:#7B2FBE;">Sign in to QuestX</a> '
+        "with this email address. You'll verify your email with a one-time code on first login.</p>"
+        if login_url
+        else "<p>Sign in to QuestX with this email address.</p>"
+    )
+    inner = f"""
+        <p>Hi <strong>{student_name or 'there'}</strong>,</p>
+        <p>{org_line}</p>
+        {link}
+    """
+    return send_email(to_email, "You've been added to QuestX", _shell("Welcome to QuestX", inner))
+
+
+def send_quiz_schedule_email(
+    to_email: str,
+    student_name: str,
+    quiz_title: str,
+    opens_at: str,
+    closes_at: str | None = None,
+    organization_name: str | None = None,
+):
+    """Sent to a student when their organization schedules a quiz window."""
+    when = f"<p><strong>Opens:</strong> {opens_at}</p>"
+    if closes_at:
+        when += f"<p><strong>Closes:</strong> {closes_at}</p>"
+    by = f" by {organization_name}" if organization_name else ""
+    inner = f"""
+        <p>Hi <strong>{student_name or 'there'}</strong>,</p>
+        <p>The quiz <strong>{quiz_title}</strong> has been scheduled{by}.</p>
+        {when}
+        <p>Sign in to QuestX during this window to take the quiz.</p>
+    """
+    return send_email(
+        to_email,
+        f"Quiz scheduled: {quiz_title}",
+        _shell("A quiz has been scheduled for you", inner),
+    )
+
+
 def send_payment_reminder_email(
     to_email: str,
     student_name: str,

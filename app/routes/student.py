@@ -915,12 +915,16 @@ async def available_quizzes(student_id: str):
         except:
             pass
 
+    from app.services.quiz_schedule import org_windows_for_org, overlay_window
+    org_windows = await org_windows_for_org(org_id) if org_id else {}
+
     quizzes = []
     async for quiz in db.quizzes.find(
         {"_id": {"$in": quiz_object_ids}}
     ).sort("_id", -1):
         quiz["_id"] = str(quiz["_id"])
         quiz["submitted"] = quiz["_id"] in submitted_quiz_ids
+        quiz = overlay_window(quiz, org_windows.get(quiz["_id"]))
         quizzes.append(quiz)
     return quizzes
 

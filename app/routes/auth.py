@@ -10,7 +10,8 @@ from app.database.mongodb import db
 import csv
 import io
 from pydantic import EmailStr
-from app.core.email import send_otp_email 
+from app.core.email import send_otp_email, send_student_welcome_email
+from app.core.config import settings
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options
 from app.models.user import (
     UserCreate,
@@ -461,10 +462,47 @@ async def register_organization_students_csv(
             "created_at": datetime.utcnow()
         })
 
+    # ── Licence check — can't import more students than paid-for seats ────────
+    org_oid = str(organization_doc["_id"])
+    seats_total = int(organization_doc.get("seats_total", 0) or 0)
+    seats_used = await db.users.count_documents({
+        "role": "student", "organization_id": org_oid, "status": {"$ne": "deleted"},
+    })
+    seats_available = max(0, seats_total - seats_used)
+    if len(to_insert) > seats_available:
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "insufficient_licences",
+                "message": (
+                    f"This upload has {len(to_insert)} new students but you only have "
+                    f"{seats_available} licence(s) left. Buy "
+                    f"{len(to_insert) - seats_available} more before importing."
+                ),
+                "seats_total": seats_total,
+                "seats_used": seats_used,
+                "seats_available": seats_available,
+                "needed": len(to_insert) - seats_available,
+            },
+        )
+
     inserted_ids = []
     if to_insert:
         result = await db.users.insert_many(to_insert, ordered=False)
         inserted_ids = [str(_id) for _id in result.inserted_ids]
+
+    # Welcome email to each imported student (best-effort)
+    for doc in to_insert:
+        try:
+            await asyncio.to_thread(
+                send_student_welcome_email,
+                doc["email"],
+                doc.get("name") or "there",
+                organization_doc.get("name"),
+                f"{settings.FRONTEND_URL}/login",
+            )
+        except Exception as exc:  # pragma: no cover
+            print(f"[EMAIL ERROR] welcome {doc.get('email')}: {exc}")
 
     return {
         "message": f"{len(inserted_ids)} students registered, {len(skipped)} skipped, {len(row_errors)} invalid rows",

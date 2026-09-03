@@ -35,7 +35,10 @@ from app.models.payment import CreateCheckoutRequest
 from app.services.stripe_service import (
     all_pricing,
     create_checkout_session,
+    create_seat_checkout_session,
     get_price_for_country,
+    seat_quote,
+    seat_unit_price,
     verify_webhook,
 )
 
@@ -119,7 +122,7 @@ async def _mark_payment_paid(
     subscription_update = {
         "subscription_status": "active",
         "subscription_activated_at": now,
-        "subscription_country": payment["country"],
+        "subscription_country": payment.get("country"),
         "subscription_currency": currency,
         "subscription_amount": amount_total / 100 if amount_total is not None else payment.get("amount"),
     }
@@ -130,12 +133,18 @@ async def _mark_payment_paid(
             {"$set": subscription_update},
         )
     else:
-        await db.organizations.update_one(
-            {"_id": ObjectId(payer_id)},
-            {"$set": subscription_update},
-        )
+        update: dict = {"$set": subscription_update}
+        # Organization seat/licence purchase → add the seats to their balance.
+        seats = int(payment.get("seats") or 0)
+        if seats > 0:
+            update["$inc"] = {"seats_total": seats}
+        await db.organizations.update_one({"_id": ObjectId(payer_id)}, update)
 
-    return {"status": "paid", "subscription_status": "active"}
+    return {
+        "status": "paid",
+        "subscription_status": "active",
+        "seats_added": int(payment.get("seats") or 0),
+    }
 
 
 def _school_discount_percent(student_count: int) -> int:
@@ -166,7 +175,18 @@ async def get_pricing():
             {"min_students": 60, "discount_percent": 15},
             {"min_students": 100, "discount_percent": 20},
         ],
+        "seat_tiers": seat_quote(1)["tiers"],
+        "seat_base_price": seat_quote(1)["base_unit_price"],
     }
+
+
+@router.get("/seat-pricing", summary="Live price breakdown for a seat/licence purchase")
+async def get_seat_pricing(quantity: int = Query(1, ge=1, le=100000)):
+    """
+    Public. Given a number of student licences, returns the per-seat price,
+    volume discount, total, and a 'next tier' nudge for the billing page.
+    """
+    return seat_quote(quantity)
 
 
 @router.get("/unpaid-students", summary="List unpaid students for admin")
@@ -263,6 +283,60 @@ async def create_checkout(
     - Optionally, the frontend can pass `country` in the request body to override.
     - Returns `{ checkout_url }` — redirect the user to this URL.
     """
+    payer_type = payer["payer_type"]
+    payer_id = payer["payer_id"]
+
+    # ── Organizations: buy student licences (seats) ──────────────────────────
+    # Seats ARE the subscription. Orgs can top up any time.
+    if payer_type == "organization":
+        quantity = int(body.quantity or 0)
+        if quantity < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Specify how many student licences to buy (quantity >= 1).",
+            )
+
+        unit_cents, discount_percent = seat_unit_price(quantity)
+        total_cents = unit_cents * quantity
+
+        try:
+            session = create_seat_checkout_session(
+                organization_id=payer_id,
+                quantity=quantity,
+                payer_email=payer["email"],
+                frontend_url=settings.FRONTEND_URL,
+            )
+        except stripe_lib.error.StripeError as exc:
+            raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
+
+        await db.payments.insert_one({
+            "payer_type": "organization",
+            "payer_id": payer_id,
+            "email": payer["email"],
+            "purchase_type": "seats",
+            "seats": quantity,
+            "currency": "USD",
+            "unit_amount": unit_cents / 100,
+            "unit_amount_cents": unit_cents,
+            "amount": total_cents / 100,
+            "amount_cents": total_cents,
+            "discount_percent": discount_percent,
+            "stripe_session_id": session.id,
+            "status": "pending",
+            "created_at": datetime.utcnow(),
+        })
+
+        return {
+            "checkout_url": session.url,
+            "session_id": session.id,
+            "seats": quantity,
+            "unit_amount": unit_cents / 100,
+            "amount": total_cents / 100,
+            "currency": "USD",
+            "discount_percent": discount_percent,
+        }
+
+    # ── Solo students: fixed one-time access fee ─────────────────────────────
     # Resolve country: body override → profile → error
     country = body.country or payer.get("country")
     if not country:
@@ -276,20 +350,8 @@ async def create_checkout(
 
     # Base price is fixed at $10 USD for all countries
     amount_cents, currency, _ = get_price_for_country(country)
-
-    payer_type = payer["payer_type"]
-    payer_id = payer["payer_id"]
     discount_percent = 0
     student_count = None
-
-    if payer_type == "organization":
-        student_count = await db.users.count_documents({
-            "role": "student",
-            "organization_id": payer_id,
-        })
-        discount_percent = _school_discount_percent(student_count)
-        if discount_percent > 0:
-            amount_cents = int(round(amount_cents * (100 - discount_percent) / 100))
 
     # Prevent duplicate active subscriptions
 
@@ -514,4 +576,69 @@ async def payment_status(payer: dict = Depends(_get_current_payer)):
             "stripe_session_id": last_payment.get("stripe_session_id"),
         })
 
+    if payer_type == "organization":
+        response["licence"] = await _licence_summary(payer_id)
+
     return response
+
+
+# ── Organization licences (seats) ────────────────────────────────────────────
+
+async def _licence_summary(org_id: str) -> dict:
+    """
+    Seat accounting for an organization.
+      seats_total     — licences ever purchased (paid)
+      seats_used      — current active students
+      seats_available — spare licences (carry over to next time)
+      over_allocated  — students beyond what's paid for (must buy more)
+    """
+    org = await db.organizations.find_one({"_id": ObjectId(org_id)})
+    seats_total = int((org or {}).get("seats_total", 0) or 0)
+    seats_used = await db.users.count_documents({
+        "role": "student",
+        "organization_id": org_id,
+        "status": {"$ne": "deleted"},
+    })
+    return {
+        "seats_total": seats_total,
+        "seats_used": seats_used,
+        "seats_available": max(0, seats_total - seats_used),
+        "over_allocated": max(0, seats_used - seats_total),
+        "subscription_status": (org or {}).get("subscription_status", "inactive"),
+        "has_paid": seats_total > 0,
+    }
+
+
+@router.get("/licence", summary="Organization licence / seat balance")
+async def get_licence(payer: dict = Depends(_get_current_payer)):
+    if payer["payer_type"] != "organization":
+        raise HTTPException(status_code=403, detail="Organizations only")
+    return await _licence_summary(payer["payer_id"])
+
+
+@router.get("/history", summary="Payment / purchase history for the current payer")
+async def payment_history(payer: dict = Depends(_get_current_payer)):
+    rows = (
+        await db.payments.find({
+            "payer_id": payer["payer_id"],
+            "payer_type": payer["payer_type"],
+        })
+        .sort("created_at", -1)
+        .to_list(length=500)
+    )
+    out = []
+    for r in rows:
+        out.append({
+            "id": str(r["_id"]),
+            "status": r.get("status"),
+            "purchase_type": r.get("purchase_type", "subscription"),
+            "seats": r.get("seats"),
+            "unit_amount": r.get("unit_amount"),
+            "amount": r.get("amount_total") or r.get("amount"),
+            "currency": (r.get("currency") or "USD").upper(),
+            "discount_percent": r.get("discount_percent", 0),
+            "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+            "paid_at": r["paid_at"].isoformat() if r.get("paid_at") else None,
+            "stripe_session_id": r.get("stripe_session_id"),
+        })
+    return out

@@ -10,10 +10,13 @@ class CreateCheckoutRequest(BaseModel):
     payer_type: "student" or "organization"
     country:    optional override; if omitted, country is read from the
                 authenticated user's/org's profile in the database.
+    quantity:   for organizations — number of student licences (seats) to buy.
+                Ignored for solo students.
     """
     payer_type: Optional[Literal["student", "organization"]] = None
     # country can be sent by the frontend or auto-detected from the profile
     country: Optional[str] = None
+    quantity: Optional[int] = None
 
 
 class PricingEntry(BaseModel):

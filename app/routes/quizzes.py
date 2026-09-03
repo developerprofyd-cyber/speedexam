@@ -20,6 +20,7 @@ from app.models.quiz import (
 )
 from app.models.quiz_assignment import QuizAssignmentCreate
 from app.services.results_visibility import results_meta
+from app.services.quiz_schedule import org_window, overlay_window
 
 router = APIRouter(
     prefix="/quizzes",
@@ -187,20 +188,29 @@ async def get_quiz(
 
     # Expiry and access window checks
     now_str = datetime.utcnow().isoformat()
-    
-    # Parse dates if they exist
-    opens_at = quiz.get("access_opens")
-    closes_at = quiz.get("access_closes")
-    
+
     # If the user is a student, we enforce access restrictions
     if user_role == "student":
+        # Fetch the student early so an org-set schedule can override the
+        # quiz's own window for that org's students.
+        student = None
+        if student_id:
+            student = await db.users.find_one({"student_id": student_id})
+            if not student:
+                raise HTTPException(status_code=404, detail="Student not found")
+            window = await org_window(quiz["_id"], student.get("organization_id"))
+            quiz = overlay_window(quiz, window)
+
+        opens_at = quiz.get("access_opens")
+        closes_at = quiz.get("access_closes")
+
         # Check if quiz is open yet
         if opens_at and now_str < opens_at:
             raise HTTPException(
                 status_code=403,
                 detail=f"This quiz is scheduled to open at {opens_at}."
             )
-        
+
         # Check if quiz has expired / deadline passed
         if closes_at and now_str > closes_at:
             raise HTTPException(
@@ -215,13 +225,9 @@ async def get_quiz(
                 status_code=403,
                 detail="Access restricted: This quiz requires logging in through the Student Login Portal."
             )
-            
+
         # Check assignment access
         if student_id:
-            student = await db.users.find_one({"student_id": student_id})
-            if not student:
-                raise HTTPException(status_code=404, detail="Student not found")
-                
             year_group = student.get("year_group")
             org_id = student.get("organization_id")
             user_id = str(student.get("_id"))

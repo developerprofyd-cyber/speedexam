@@ -26,6 +26,37 @@ class OrgStudentCreate(BaseModel):
         return f"{self.first_name} {self.last_name}".strip()
 
 
+class OrgStudentUpdate(BaseModel):
+    """Edit a student from the organization portal. All fields optional."""
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    email: Optional[EmailStr] = None
+    password: Optional[str] = None          # only changes if provided
+    year_group: Optional[str] = None
+    country: Optional[str] = None
+    state: Optional[str] = None
+    city: Optional[str] = None
+    phone: Optional[str] = None
+    phone_number: Optional[str] = None
+    status: Optional[str] = None            # "active" | "suspended"
+
+    @model_validator(mode="after")
+    def _normalize(self):
+        if self.country is not None:
+            self.country = normalize_country(self.country)
+        if self.year_group is not None and self.country is not None:
+            self.year_group = normalize_school_level(self.country, self.year_group)
+        return self
+
+
+class OrgQuizSchedule(BaseModel):
+    """An organization's access window for a quiz, applied to its own students."""
+    quiz_id: str
+    opens_at: str                           # ISO datetime "2026-09-10T09:00:00"
+    closes_at: Optional[str] = None
+    notify: bool = True                     # email affected students
+
+
 class OrganizationRegister(BaseModel):
     name: str
     contact_email: EmailStr

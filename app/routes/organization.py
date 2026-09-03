@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from io import BytesIO, StringIO
 import csv
@@ -6,9 +7,11 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
-from app.core.security import get_current_org
+from app.core.config import settings
+from app.core.email import send_student_welcome_email, send_quiz_schedule_email
+from app.core.security import get_current_org, hash_password
 from app.database.mongodb import db
-from app.models.organization import OrgStudentCreate
+from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizSchedule
 from app.services.scoring import is_correct_answer
 from app.services.student_accounts import create_pending_student
 from app.services.results_visibility import results_visible
@@ -49,6 +52,40 @@ async def _assert_student_belongs_to_org(student_id: str, org_id: str):
 def _serialize(doc: dict) -> dict:
     doc["_id"] = str(doc["_id"])
     return doc
+
+
+async def _seat_status(org_id: str) -> dict:
+    org = await db.organizations.find_one({"_id": ObjectId(org_id)})
+    seats_total = int((org or {}).get("seats_total", 0) or 0)
+    seats_used = await db.users.count_documents({
+        "role": "student", "organization_id": org_id, "status": {"$ne": "deleted"},
+    })
+    return {
+        "seats_total": seats_total,
+        "seats_used": seats_used,
+        "seats_available": max(0, seats_total - seats_used),
+        "over_allocated": max(0, seats_used - seats_total),
+    }
+
+
+async def _assert_seats_available(org_id: str, adding: int = 1) -> dict:
+    """Block adding students beyond the paid licence count."""
+    s = await _seat_status(org_id)
+    if s["seats_used"] + adding > s["seats_total"]:
+        short = s["seats_used"] + adding - s["seats_total"]
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "insufficient_licences",
+                "message": (
+                    f"You have {s['seats_available']} student licence(s) left. "
+                    f"Buy {short} more licence(s) before adding these students."
+                ),
+                **s,
+                "needed": short,
+            },
+        )
+    return s
 
 
 async def _quiz_visibility_map(quiz_ids) -> dict:
@@ -193,12 +230,15 @@ async def org_students(
 @router.post("/students", status_code=201)
 async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_current_org)):
     """
-    Add one student manually (all fields). The student verifies their email
-    (OTP) on first login. An OTP email is sent now.
+    Add one student manually (all fields). Consumes one student licence.
+    The student gets a welcome email and verifies their email (OTP) on first login.
     """
+    org_id = _org_id_from_token(org)
     email = payload.email.strip().lower()
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="A user with this email already exists")
+
+    await _assert_seats_available(org_id, adding=1)
 
     doc = await create_pending_student(
         first_name=payload.first_name.strip(),
@@ -209,17 +249,264 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
         country=payload.country,
         state=payload.state,
         phone=payload.phone,
-        organization_id=_org_id_from_token(org),
+        organization_id=org_id,
         organization_name=org.get("organization_name"),
         send_email=True,
     )
+
+    # Welcome email (in addition to the OTP verification email)
+    try:
+        await asyncio.to_thread(
+            send_student_welcome_email,
+            email,
+            doc["name"],
+            org.get("organization_name"),
+            f"{settings.FRONTEND_URL}/login",
+        )
+    except Exception as exc:  # pragma: no cover
+        print(f"[EMAIL ERROR] welcome {email}: {exc}")
+
+    seats = await _seat_status(org_id)
     return {
-        "message": "Student added — they'll verify their email on first login.",
+        "message": "Student added — a welcome email has been sent.",
         "student_id": doc["student_id"],
         "email": doc["email"],
         "name": doc["name"],
         "year_group": doc["year_group"],
+        "seats": seats,
     }
+
+
+@router.put("/students/{student_id}")
+async def org_update_student(
+    student_id: str,
+    payload: OrgStudentUpdate,
+    org: dict = Depends(get_current_org),
+):
+    """Edit any field of a student that belongs to this organization."""
+    org_id = _org_id_from_token(org)
+    student = await _assert_student_belongs_to_org(student_id, org_id)
+
+    update: dict = {}
+    data = payload.model_dump(exclude_unset=True)
+
+    if "email" in data and data["email"]:
+        new_email = data["email"].strip().lower()
+        if new_email != student.get("email"):
+            clash = await db.users.find_one({"email": new_email, "student_id": {"$ne": student_id}})
+            if clash:
+                raise HTTPException(status_code=400, detail="Another user already uses that email")
+            update["email"] = new_email
+            # email changed → require re-verification on next login
+            update["is_verified"] = False
+            update["status"] = "pending"
+
+    for field in ("year_group", "country", "state", "city", "phone", "phone_number"):
+        if field in data:
+            update[field] = data[field]
+
+    if data.get("first_name") or data.get("last_name"):
+        first = (data.get("first_name") or student.get("first_name") or "").strip()
+        last = (data.get("last_name") or student.get("last_name") or "").strip()
+        update["first_name"] = first
+        update["last_name"] = last
+        update["name"] = f"{first} {last}".strip()
+
+    if data.get("password"):
+        update["password"] = hash_password(data["password"])
+
+    if data.get("status") in ("active", "suspended") and "status" not in update:
+        update["status"] = data["status"]
+
+    if not update:
+        raise HTTPException(status_code=400, detail="No changes supplied")
+
+    update["updated_at"] = datetime.utcnow()
+    await db.users.update_one({"student_id": student_id, "organization_id": org_id}, {"$set": update})
+
+    fresh = await db.users.find_one({"student_id": student_id})
+    fresh = _serialize(fresh)
+    fresh.pop("password", None)
+    fresh.pop("otp", None)
+    return {"message": "Student updated", "student": fresh}
+
+
+@router.delete("/students/{student_id}")
+async def org_delete_student(student_id: str, org: dict = Depends(get_current_org)):
+    """
+    Permanently remove a student — but only while they have no quiz results.
+    Once a student has submitted a quiz, their record is locked for reporting.
+    Frees the licence seat for reuse.
+    """
+    org_id = _org_id_from_token(org)
+    await _assert_student_belongs_to_org(student_id, org_id)
+
+    has_result = await db.submissions.find_one({"student_id": student_id})
+    if has_result:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This student has quiz results and can no longer be deleted. "
+                "You can suspend them instead."
+            ),
+        )
+
+    await db.users.delete_one({"student_id": student_id, "organization_id": org_id})
+    # Clean up traces that only make sense while the student exists
+    await db.quiz_attempts.delete_many({"student_id": student_id})
+    await db.groups.update_many({}, {"$pull": {"student_ids": student_id}})
+    await db.quiz_assignments.update_many(
+        {"target_type": "individual"},
+        {"$pull": {"target_ids": student_id}},
+    )
+
+    seats = await _seat_status(org_id)
+    return {"message": "Student deleted", "seats": seats}
+
+
+# ─── Quiz scheduling ─────────────────────────────────────────────────────────
+# An organization can set the date/time window during which its own students
+# may take a quiz the admin has assigned to them. Stored in org_quiz_schedules
+# and overlaid on the quiz's own access window for that org's students only.
+
+async def _org_student_or_conds(org_id: str) -> list[dict]:
+    students = await db.users.find(
+        {"role": "student", "organization_id": org_id}
+    ).to_list(length=None)
+    year_groups = sorted({s.get("year_group") for s in students if s.get("year_group")})
+    student_ids = [s["student_id"] for s in students]
+    user_ids = [str(s["_id"]) for s in students]
+
+    or_conds: list[dict] = [
+        {"target_type": "everyone"},
+        {"target_type": "organization", "target_ids": org_id},
+    ]
+    if year_groups:
+        or_conds.append({"target_type": "year_group", "target_ids": {"$in": year_groups}})
+    if student_ids or user_ids:
+        or_conds.append({"target_type": "individual", "target_ids": {"$in": student_ids + user_ids}})
+    group_ids = [
+        str(gid) for gid in await db.groups.distinct(
+            "_id", {"student_ids": {"$in": student_ids + user_ids}}
+        )
+    ]
+    if group_ids:
+        or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
+    return or_conds
+
+
+@router.get("/quiz-schedules")
+async def org_list_quiz_schedules(org: dict = Depends(get_current_org)):
+    """Quizzes assigned to this org's students, with any org-set schedule."""
+    org_id = _org_id_from_token(org)
+    or_conds = await _org_student_or_conds(org_id)
+    quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+
+    schedules = {
+        s["quiz_id"]: s
+        async for s in db.org_quiz_schedules.find({"organization_id": org_id})
+    }
+
+    out = []
+    for qid in quiz_ids:
+        if not ObjectId.is_valid(qid):
+            continue
+        quiz = await db.quizzes.find_one(
+            {"_id": ObjectId(qid)},
+            {"title": 1, "access_opens": 1, "access_closes": 1, "timer_mode": 1, "timer_value": 1},
+        )
+        if not quiz:
+            continue
+        sch = schedules.get(qid)
+        out.append({
+            "quiz_id": qid,
+            "quiz_title": quiz.get("title"),
+            "default_opens_at": quiz.get("access_opens"),
+            "default_closes_at": quiz.get("access_closes"),
+            "scheduled_opens_at": sch.get("opens_at") if sch else None,
+            "scheduled_closes_at": sch.get("closes_at") if sch else None,
+            "is_scheduled": bool(sch),
+        })
+    out.sort(key=lambda q: (not q["is_scheduled"], q["quiz_title"] or ""))
+    return out
+
+
+@router.post("/quiz-schedules")
+async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(get_current_org)):
+    """Create/replace this org's access window for a quiz + optionally email students."""
+    org_id = _org_id_from_token(org)
+
+    if not ObjectId.is_valid(payload.quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid quiz id")
+    quiz = await db.quizzes.find_one({"_id": ObjectId(payload.quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    # The quiz must actually be assigned to this org's students
+    or_conds = await _org_student_or_conds(org_id)
+    assigned = await db.quiz_assignments.find_one({"$or": or_conds, "quiz_id": payload.quiz_id})
+    if not assigned:
+        raise HTTPException(
+            status_code=403,
+            detail="This quiz is not assigned to your students.",
+        )
+
+    if payload.closes_at and payload.closes_at <= payload.opens_at:
+        raise HTTPException(status_code=400, detail="Close time must be after open time")
+
+    doc = {
+        "organization_id": org_id,
+        "quiz_id": payload.quiz_id,
+        "opens_at": payload.opens_at,
+        "closes_at": payload.closes_at,
+        "updated_at": datetime.utcnow(),
+    }
+    await db.org_quiz_schedules.update_one(
+        {"organization_id": org_id, "quiz_id": payload.quiz_id},
+        {"$set": doc, "$setOnInsert": {"created_at": datetime.utcnow()}},
+        upsert=True,
+    )
+
+    notified = 0
+    if payload.notify:
+        students = await db.users.find(
+            {"role": "student", "organization_id": org_id}
+        ).to_list(length=None)
+        for s in students:
+            if not s.get("email"):
+                continue
+            try:
+                await asyncio.to_thread(
+                    send_quiz_schedule_email,
+                    s["email"],
+                    s.get("name") or s.get("first_name") or "there",
+                    quiz.get("title") or "Quiz",
+                    payload.opens_at,
+                    payload.closes_at,
+                    org.get("organization_name"),
+                )
+                notified += 1
+            except Exception as exc:  # pragma: no cover
+                print(f"[EMAIL ERROR] schedule {s.get('email')}: {exc}")
+
+    return {
+        "message": "Quiz schedule saved",
+        "quiz_id": payload.quiz_id,
+        "opens_at": payload.opens_at,
+        "closes_at": payload.closes_at,
+        "students_notified": notified,
+    }
+
+
+@router.delete("/quiz-schedules/{quiz_id}")
+async def org_clear_quiz_schedule(quiz_id: str, org: dict = Depends(get_current_org)):
+    org_id = _org_id_from_token(org)
+    res = await db.org_quiz_schedules.delete_one(
+        {"organization_id": org_id, "quiz_id": quiz_id}
+    )
+    if not res.deleted_count:
+        raise HTTPException(status_code=404, detail="No schedule set for this quiz")
+    return {"message": "Schedule cleared — the quiz reverts to its default window."}
 
 
 @router.get("/students/{student_id}")
