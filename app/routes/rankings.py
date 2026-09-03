@@ -1,0 +1,186 @@
+from fastapi import APIRouter, HTTPException, Query
+from bson import ObjectId
+from app.core.cache import cache_get_json, cache_set_json
+from app.database.mongodb import db
+from app.services.ranking import generate_rankings
+
+router = APIRouter(
+    prefix="/rankings",
+    tags=["Rankings"]
+)
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+def _serialize(doc: dict) -> dict:
+    doc["_id"] = str(doc["_id"])
+    return doc
+
+
+async def _get_scope_rankings(
+    quiz_id: str,
+    scope_type: str,
+    scope_value: str | None = None
+) -> list:
+    cache_key = f"rank:{quiz_id}:{scope_type}:{scope_value or ''}"
+    cached = await cache_get_json(cache_key)
+    if cached is not None:
+        return cached
+
+    query: dict = {"quiz_id": quiz_id, "scope_type": scope_type}
+    if scope_value:
+        query["scope_value"] = scope_value
+
+    results = []
+    async for doc in db.rankings.find(query).sort("position", 1):
+        results.append(_serialize(doc))
+
+    await cache_set_json(cache_key, results, ttl=60)
+    return results
+
+
+# ─── Per-Quiz Rankings ────────────────────────────────────────────────────────
+
+@router.get("/{quiz_id}/global")
+async def global_rankings(quiz_id: str):
+    """All students ranked globally for this quiz."""
+    return await _get_scope_rankings(quiz_id, "global")
+
+
+@router.get("/{quiz_id}/country/{country}")
+async def country_rankings(quiz_id: str, country: str):
+    """Rankings within a specific country for this quiz."""
+    return await _get_scope_rankings(quiz_id, "country", country)
+
+
+@router.get("/{quiz_id}/state/{state}")
+async def state_rankings(quiz_id: str, state: str):
+    """Rankings within a specific state/province for this quiz."""
+    return await _get_scope_rankings(quiz_id, "state", state)
+
+
+@router.get("/{quiz_id}/school/{org_id}")
+async def school_rankings(quiz_id: str, org_id: str):
+    """Rankings within a specific school/organization for this quiz."""
+    return await _get_scope_rankings(quiz_id, "school", org_id)
+
+
+@router.get("/{quiz_id}/year-group/{year_group}")
+async def year_group_rankings(quiz_id: str, year_group: str):
+    """Rankings within a specific year group/grade for this quiz."""
+    return await _get_scope_rankings(quiz_id, "year_group", year_group)
+
+
+@router.get("/{quiz_id}")
+async def quiz_leaderboard(quiz_id: str):
+    """
+    Default leaderboard for a quiz — returns global scope.
+    Kept for backwards compatibility with existing frontend calls.
+    """
+    return await _get_scope_rankings(quiz_id, "global")
+
+
+# ─── Global Leaderboard (across all quizzes) ──────────────────────────────────
+
+@router.get("/leaderboard/global")
+async def global_leaderboard(
+    limit: int = Query(50, ge=1, le=200),
+    country: str = Query(None),
+    year_group: str = Query(None),
+    org_id: str = Query(None)
+):
+    """
+    Top N students across ALL quizzes by total score.
+    Optionally filter by country, year_group, or organization.
+    """
+    # Build match filter on submissions
+    match: dict = {}
+    if country:
+        match["country"] = country
+    if year_group:
+        match["year_group"] = year_group
+    if org_id:
+        match["organization_id"] = org_id
+
+    pipeline = [
+        {"$match": match} if match else {"$match": {}},
+        {
+            "$group": {
+                "_id": "$student_id",
+                "student_name": {"$first": "$student_name"},
+                "country": {"$first": "$country"},
+                "state": {"$first": "$state"},
+                "year_group": {"$first": "$year_group"},
+                "organization_id": {"$first": "$organization_id"},
+                "total_score": {"$sum": "$score"},
+                "total_attempts": {"$sum": 1},
+                "avg_percentage": {"$avg": "$percentage"},
+                "best_score": {"$max": "$score"},
+                "total_time": {"$sum": "$time_taken"},
+            }
+        },
+        {"$sort": {"total_score": -1, "total_time": 1}},
+        {"$limit": limit}
+    ]
+
+    leaderboard = []
+    position = 1
+    async for row in db.submissions.aggregate(pipeline):
+        leaderboard.append({
+            "position": position,
+            "student_id": row["_id"],
+            "student_name": row.get("student_name"),
+            "country": row.get("country"),
+            "state": row.get("state"),
+            "year_group": row.get("year_group"),
+            "organization_id": row.get("organization_id"),
+            "total_score": row["total_score"],
+            "total_attempts": row["total_attempts"],
+            "avg_percentage": round(row["avg_percentage"], 2),
+            "best_score": row["best_score"],
+            "medal": {1: "gold", 2: "silver", 3: "bronze"}.get(position)
+        })
+        position += 1
+
+    return leaderboard
+
+
+# ─── Regenerate Rankings ──────────────────────────────────────────────────────
+
+@router.post("/generate/{quiz_id}")
+async def regenerate_rankings(quiz_id: str):
+    """
+    Manually trigger ranking generation for a quiz.
+    Useful after admin edits or data corrections.
+    """
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+
+    quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    await generate_rankings(quiz_id)
+    return {"message": f"Rankings regenerated for quiz {quiz_id}"}
+
+
+# ─── Student's ranking positions across all scopes ────────────────────────────
+
+@router.get("/student/{student_id}")
+async def student_rankings(
+    student_id: str,
+    quiz_id: str = Query(None, description="Filter to a specific quiz")
+):
+    """
+    All ranking positions for a student across all scopes.
+    Optionally filter to a specific quiz.
+    """
+    query: dict = {"student_id": student_id}
+    if quiz_id:
+        query["quiz_id"] = quiz_id
+
+    results = []
+    async for doc in db.rankings.find(query).sort("snapshot_at", -1):
+        results.append(_serialize(doc))
+
+    return results

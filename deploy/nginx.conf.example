@@ -1,0 +1,33 @@
+# /etc/nginx/sites-available/questx-api  (symlink into sites-enabled)
+#
+# Terminates TLS and proxies to gunicorn on 127.0.0.1:8000.
+# Run `certbot --nginx -d api.questxquiz.com` after this is in place.
+
+server {
+    listen 80;
+    server_name api.questxquiz.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name api.questxquiz.com;
+
+    # certbot fills these in
+    ssl_certificate     /etc/letsencrypt/live/api.questxquiz.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/api.questxquiz.com/privkey.pem;
+
+    # allow blog cover / inline image uploads (app caps at 10 MB)
+    client_max_body_size 12m;
+
+    # real client IP for the rate limiter
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Host $host;
+
+    location / {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_http_version 1.1;
+        proxy_read_timeout 65s;
+    }
+}
