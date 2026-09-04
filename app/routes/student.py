@@ -10,7 +10,7 @@ import csv
 import re
 from app.models.user import UserCreate
 from app.core.security import hash_password, viewer_is_admin
-from app.core.schooling import normalize_school_level, schooling_options
+from app.core.schooling import normalize_school_level, schooling_options, extract_level
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
 from fastapi import Depends
@@ -823,9 +823,16 @@ async def dashboard(student_id: str):
     org_id = student.get("organization_id")
     user_id = str(student.get("_id"))
 
+    level = student.get("level") or extract_level(year_group)
+    session_name = student.get("session")
+
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
+    if level:
+        or_conds.append({"target_type": "level", "target_ids": {"$in": [level]}})
+    if session_name:
+        or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
     if org_id:
         or_conds.append({"target_type": "organization", "target_ids": {"$in": [org_id]}})
     if student_id or user_id:
@@ -884,9 +891,16 @@ async def available_quizzes(student_id: str):
     org_id = student.get("organization_id")
     user_id = str(student.get("_id"))
 
+    level = student.get("level") or extract_level(year_group)
+    session_name = student.get("session")
+
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
+    if level:
+        or_conds.append({"target_type": "level", "target_ids": {"$in": [level]}})
+    if session_name:
+        or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
     if org_id:
         or_conds.append({"target_type": "organization", "target_ids": {"$in": [org_id]}})
     if student_id or user_id:

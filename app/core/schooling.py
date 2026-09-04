@@ -108,6 +108,35 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
     return f"{term} {level}{suffix}"
 
 
+# ── Level names ────────────────────────────────────────────────────────────
+# Country-agnostic level labels. The frontend embeds one as a parenthetical
+# suffix on year_group at registration, e.g. "Grade 3 (Novas)" (USA/Canada) or
+# "Year 3 (Novas)" (UK/Ireland/Australia/New Zealand) — "Novas" always means
+# the same level regardless of which country's grade/year numbering produced
+# it. Keep this list in sync with LEVEL_NAMES in the frontend
+# (lib/schooling.ts, app/register/page.tsx, app/admin/quizzes/create/page.tsx).
+LEVEL_NAMES = [
+    "Novas", "Cadets", "Voyagers", "Quasars",
+    "Titans", "Guardians", "Sentinels", "Legends",
+]
+
+_LEVEL_LOOKUP = {name.lower(): name for name in LEVEL_NAMES}
+
+
+def extract_level(year_group: Optional[str]) -> Optional[str]:
+    """
+    Pull the country-agnostic level name out of a stored year_group value,
+    e.g. "Grade 3 (Novas)" -> "Novas". Returns None when no recognized level
+    label is present (legacy data with no parenthetical suffix).
+    """
+    if not year_group:
+        return None
+    match = re.search(r"\(([^)]+)\)", year_group)
+    if not match:
+        return None
+    return _LEVEL_LOOKUP.get(match.group(1).strip().lower())
+
+
 def schooling_options() -> List[Dict]:
     return [
         {

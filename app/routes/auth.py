@@ -12,7 +12,7 @@ import io
 from pydantic import EmailStr
 from app.core.email import send_otp_email, send_student_welcome_email
 from app.core.config import settings
-from app.core.schooling import normalize_country, normalize_school_level, schooling_options
+from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
 from app.models.user import (
     UserCreate,
     UserLogin,
@@ -22,6 +22,7 @@ from app.models.user import (
     OTPVerify,
     OTPResend,
     ForgotPasswordRequest,
+    ResetOTPVerify,
     ResetPasswordRequest,
 )
 from app.models.organization import (
@@ -255,6 +256,10 @@ async def register_student(user: UserCreate):
 
         # Year 1, Year 2, Year 3 ...
         "year_group": user.year_group,
+        # Country-agnostic level (e.g. "Novas") — drives level-based quiz assignment
+        "level": user.level,
+        # Solo-only: which admin-managed registration intake they signed up under
+        "session": user.session,
 
         # location fields
         "country": user.country,
@@ -445,6 +450,7 @@ async def register_organization_students_csv(
             "role": "student",
             "student_type": "organization",
             "year_group": year_group,
+            "level": extract_level(year_group),
             "organization_id": str(organization_doc.get("_id")),
             "organization_email": organization_doc.get("contact_email"),
             "organization_name": organization_doc.get("name"),
@@ -822,6 +828,85 @@ async def student_forgot_password(payload: ForgotPasswordRequest):
         "message": "If an account with that email exists, an OTP has been sent.",
         # "otp": otp  # ← remove in production
     }
+
+
+@router.post("/forgot-password")
+async def unified_forgot_password(payload: ForgotPasswordRequest):
+    """Send one reset OTP for whichever account owns this email address."""
+    email = payload.email.strip().lower()
+    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
+    collection = db.users
+    display_name = "User"
+
+    if account:
+        display_name = account.get("name") or account.get("email") or "User"
+    else:
+        account = await db.organizations.find_one({"contact_email": email})
+        collection = db.organizations
+        display_name = account.get("name", "Organization") if account else "User"
+
+    # Keep the response identical when no account exists to avoid email enumeration.
+    if account:
+        otp = f"{random.randint(1000, 9999)}"
+        await collection.update_one(
+            {"_id": account["_id"]},
+            {"$set": {"reset_otp": otp, "reset_otp_expiry": datetime.utcnow() + timedelta(minutes=5)}}
+        )
+        try:
+            await asyncio.to_thread(send_otp_email, email, otp, display_name)
+        except Exception as e:
+            print(f"[EMAIL ERROR] {email}: {e}")
+
+    return {"message": "If an account with that email exists, an OTP has been sent."}
+
+
+@router.post("/reset-password")
+async def unified_reset_password(payload: ResetPasswordRequest):
+    """Reset the password for the account matching the email and OTP."""
+    email = payload.email.strip().lower()
+    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
+    collection = db.users
+
+    if not account:
+        account = await db.organizations.find_one({"contact_email": email})
+        collection = db.organizations
+
+    if not account:
+        raise HTTPException(status_code=400, detail="Invalid reset request.")
+
+    if not account.get("reset_otp") or not account.get("reset_otp_expiry"):
+        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
+    if datetime.utcnow() > account["reset_otp_expiry"]:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+    if account["reset_otp"] != payload.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    await collection.update_one(
+        {"_id": account["_id"]},
+        {
+            "$set": {"password": hash_password(payload.new_password)},
+            "$unset": {"reset_otp": "", "reset_otp_expiry": ""},
+        },
+    )
+    return {"message": "Password reset successfully. You can now login with your new password."}
+
+
+@router.post("/verify-reset-otp")
+async def verify_unified_reset_otp(payload: ResetOTPVerify):
+    """Validate a reset OTP before showing the new-password form."""
+    email = payload.email.strip().lower()
+    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
+    if not account:
+        account = await db.organizations.find_one({"contact_email": email})
+
+    if not account or not account.get("reset_otp") or not account.get("reset_otp_expiry"):
+        raise HTTPException(status_code=400, detail="No valid reset code found. Please request a new one.")
+    if datetime.utcnow() > account["reset_otp_expiry"]:
+        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
+    if account["reset_otp"] != payload.otp:
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+
+    return {"message": "OTP verified."}
 
 
 # ==================================================

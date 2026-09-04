@@ -304,7 +304,7 @@ async def org_update_student(
             update["is_verified"] = False
             update["status"] = "pending"
 
-    for field in ("year_group", "country", "state", "city", "phone", "phone_number"):
+    for field in ("year_group", "level", "country", "state", "city", "phone", "phone_number"):
         if field in data:
             update[field] = data[field]
 

@@ -28,6 +28,7 @@ from .routes.payments import router as payments_router
 from .routes.blogs import router as blogs_router
 from .routes.groups import router as groups_router
 from .routes.admin import router as admin_router
+from .routes.sessions import router as sessions_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -164,6 +165,7 @@ app.include_router(payments_router)
 app.include_router(blogs_router)
 app.include_router(groups_router)
 app.include_router(admin_router)
+app.include_router(sessions_router)
 
 
 # ── Startup / Shutdown ────────────────────────────────────────────────────────

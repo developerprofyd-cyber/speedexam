@@ -1,7 +1,20 @@
 from datetime import date as DateType, time as TimeType
-from pydantic import BaseModel, EmailStr, model_validator
+from pydantic import BaseModel, EmailStr, field_validator, model_validator
 from typing import Optional
-from app.core.schooling import normalize_country, normalize_school_level
+from app.core.schooling import normalize_country, normalize_school_level, extract_level
+
+
+def validate_new_password(value: str) -> str:
+    """Require a reasonable password for newly created accounts."""
+    if len(value) < 8:
+        raise ValueError("Password must be at least 8 characters.")
+    if not any(char.islower() for char in value):
+        raise ValueError("Password must include a lowercase letter.")
+    if not any(char.isupper() for char in value):
+        raise ValueError("Password must include an uppercase letter.")
+    if not any(char.isdigit() for char in value):
+        raise ValueError("Password must include a number.")
+    return value
 
 
 class UserCreate(BaseModel):
@@ -23,11 +36,19 @@ class UserCreate(BaseModel):
     city: Optional[str] = None
     organization_id: Optional[str] = None
     organization_name: Optional[str] = None
+    # Country-agnostic level derived from year_group, e.g. "Novas" — set
+    # automatically, not accepted from the client.
+    level: Optional[str] = None
+    # Solo-only: the admin-managed registration intake (e.g. "October").
+    session: Optional[str] = None
+
+    _validate_password = field_validator("password")(validate_new_password)
 
     @model_validator(mode="after")
     def validate_schooling(self):
         self.country = normalize_country(self.country)
         self.year_group = normalize_school_level(self.country, self.year_group)
+        self.level = extract_level(self.year_group)
         return self
 
 
@@ -39,8 +60,14 @@ class AdminRegister(BaseModel):
     email: EmailStr
     password: str
 
+    _validate_password = field_validator("password")(validate_new_password)
+
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+
+class ResetOTPVerify(BaseModel):
+    email: EmailStr
+    otp: str
 
 class ResetPasswordRequest(BaseModel):
     email: EmailStr
@@ -60,6 +87,9 @@ class BulkStudentEntry(BaseModel):
     state: Optional[str] = None
     # Optional per-student fields (can come from CSV columns)
     phone: Optional[str] = None
+    level: Optional[str] = None
+
+    _validate_password = field_validator("password")(validate_new_password)
 
     @model_validator(mode="after")
     def normalize_row_country(self):
@@ -70,6 +100,7 @@ class BulkStudentEntry(BaseModel):
                     "Country must be one of: USA, UK, Ireland, Australia, "
                     "Canada, New Zealand"
                 )
+        self.level = extract_level(self.year_group)
         return self
 
     @property

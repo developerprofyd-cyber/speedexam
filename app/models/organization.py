@@ -1,7 +1,8 @@
-from pydantic import BaseModel, EmailStr, model_validator
+from pydantic import BaseModel, EmailStr, field_validator, model_validator
 from typing import Optional
 
-from app.core.schooling import normalize_country, normalize_school_level
+from app.core.schooling import normalize_country, normalize_school_level, extract_level
+from app.models.user import validate_new_password
 
 
 class OrgStudentCreate(BaseModel):
@@ -20,6 +21,9 @@ class OrgStudentCreate(BaseModel):
     city: Optional[str] = None
     phone: Optional[str] = None
     phone_number: Optional[str] = None
+    level: Optional[str] = None
+
+    _validate_password = field_validator("password")(validate_new_password)
 
     @model_validator(mode="after")
     def _normalize(self):
@@ -27,6 +31,7 @@ class OrgStudentCreate(BaseModel):
             self.country = normalize_country(self.country)
         if self.country and self.year_group:
             self.year_group = normalize_school_level(self.country, self.year_group)
+        self.level = extract_level(self.year_group)
         return self
 
     @property
@@ -47,6 +52,7 @@ class OrgStudentUpdate(BaseModel):
     phone: Optional[str] = None
     phone_number: Optional[str] = None
     status: Optional[str] = None            # "active" | "suspended"
+    level: Optional[str] = None
 
     @model_validator(mode="after")
     def _normalize(self):
@@ -54,6 +60,8 @@ class OrgStudentUpdate(BaseModel):
             self.country = normalize_country(self.country)
         if self.year_group is not None and self.country is not None:
             self.year_group = normalize_school_level(self.country, self.year_group)
+        if self.year_group is not None:
+            self.level = extract_level(self.year_group)
         return self
 
 
@@ -77,6 +85,8 @@ class OrganizationRegister(BaseModel):
     state: str
     address: str
     password: str
+
+    _validate_password = field_validator("password")(validate_new_password)
 
 
 class OrganizationLogin(BaseModel):

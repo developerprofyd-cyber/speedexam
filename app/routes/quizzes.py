@@ -9,6 +9,7 @@ from bson import ObjectId
 from datetime import datetime
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
+from app.core.schooling import extract_level
 from app.core.security import get_current_admin
 from app.core.storage import upload_file_to_storage
 from app.database.mongodb import db
@@ -245,6 +246,10 @@ async def get_quiz(
             year_group = student.get("year_group")
             org_id = student.get("organization_id")
             user_id = str(student.get("_id"))
+            # Country-agnostic level ("Novas" etc). Derive on the fly for
+            # students registered before the `level` field existed.
+            level = student.get("level") or extract_level(year_group)
+            session_name = student.get("session")
 
             # Groups this student belongs to (ids as strings, matching how
             # assignment target_ids are stored by the /assign endpoint).
@@ -269,13 +274,19 @@ async def get_quiz(
                 elif t_type == "year_group" and year_group in t_ids:
                     has_access = True
                     break
+                elif t_type == "level" and level and level in t_ids:
+                    has_access = True
+                    break
+                elif t_type == "session" and session_name and session_name in t_ids:
+                    has_access = True
+                    break
                 elif t_type == "organization" and org_id and org_id in t_ids:
                     has_access = True
                     break
                 elif t_type == "group" and student_group_ids.intersection(t_ids):
                     has_access = True
                     break
-                    
+
             if not has_access:
                 raise HTTPException(status_code=403, detail="Access restricted: You are not assigned to this quiz.")
 

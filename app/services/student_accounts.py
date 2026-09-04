@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from app.core.email import send_otp_email
+from app.core.schooling import extract_level
 from app.core.security import hash_password
 from app.database.mongodb import db
 
@@ -72,6 +73,7 @@ async def create_pending_student(
         "role": "student",
         "student_type": student_type,
         "year_group": year_group,
+        "level": extract_level(year_group),
         "country": country,
         "state": state,
         "city": city,
@@ -115,6 +117,7 @@ def student_public(user: dict) -> dict:
         "time": user.get("time"),
         "student_type": user.get("student_type", "solo"),
         "year_group": user.get("year_group"),
+        "level": user.get("level"),
         "country": user.get("country"),
         "state": user.get("state"),
         "city": user.get("city"),

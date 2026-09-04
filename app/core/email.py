@@ -129,7 +129,7 @@ def send_student_welcome_email(
     )
     link = (
         f'<p><a href="{login_url}" style="color:#7B2FBE;">Sign in to QuestX</a> '
-        "with this email address. You'll verify your email with a one-time code on first login.</p>"
+        "with this email address.</p>"
         if login_url
         else "<p>Sign in to QuestX with this email address.</p>"
     )
