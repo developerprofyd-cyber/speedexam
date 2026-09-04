@@ -825,9 +825,9 @@ async def dashboard(student_id: str):
 
     or_conds = [{"target_type": "everyone"}]
     if year_group:
-        or_conds.append({"target_type": "year_group", "target_ids": year_group})
+        or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
     if org_id:
-        or_conds.append({"target_type": "organization", "target_ids": org_id})
+        or_conds.append({"target_type": "organization", "target_ids": {"$in": [org_id]}})
     if student_id or user_id:
         or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
 
@@ -886,9 +886,9 @@ async def available_quizzes(student_id: str):
 
     or_conds = [{"target_type": "everyone"}]
     if year_group:
-        or_conds.append({"target_type": "year_group", "target_ids": year_group})
+        or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
     if org_id:
-        or_conds.append({"target_type": "organization", "target_ids": org_id})
+        or_conds.append({"target_type": "organization", "target_ids": {"$in": [org_id]}})
     if student_id or user_id:
         or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
 

@@ -74,6 +74,14 @@ class QuizCreate(BaseModel):
     title: str
     description: Optional[str] = None
 
+    # Level / audience — e.g. "Beginner", "Intermediate", "Advanced"
+    level: Optional[str] = None
+
+    # Year group for auto-assignment — e.g. "Grade 4 (Cadets)", "Year 7"
+    # When provided, the quiz is automatically assigned to all students in
+    # that year group immediately after creation.
+    year_group: Optional[str] = None
+
     # Access control
     access_type: str = "Student Login Portal"   # "Student Login Portal" | "Direct Link" | "Both"
     access_opens: Optional[str] = None          # ISO datetime string e.g. "2025-06-01T09:00"

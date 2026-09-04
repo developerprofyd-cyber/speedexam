@@ -127,10 +127,24 @@ async def create_quiz(quiz: QuizCreate):
     quiz_data["results_audience"] = "both"
 
     result = await db.quizzes.insert_one(quiz_data)
+    quiz_id = str(result.inserted_id)
+
+    # Auto-assign to the specified year_group immediately after creation.
+    year_group = quiz.year_group
+    if year_group and year_group.strip():
+        assignment = {
+            "quiz_id": quiz_id,
+            "target_type": "year_group",
+            "target_ids": [year_group.strip()],
+            "assigned_by": "system",
+            "assigned_at": datetime.utcnow().isoformat(),
+        }
+        await db.quiz_assignments.insert_one(assignment)
 
     return {
         "message": "Quiz Created",
-        "quiz_id": str(result.inserted_id)
+        "quiz_id": quiz_id,
+        **({"auto_assigned_to_year_group": year_group.strip()} if year_group and year_group.strip() else {}),
     }
 # get all quizzes (paginated)
 @router.get("/")

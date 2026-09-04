@@ -93,15 +93,19 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
             f"{config.min_level}-{config.max_level}"
         )
 
+    # Preserve optional parenthetical label, e.g. "(Cadets)" from "Grade 4 (Cadets)"
+    paren_match = re.search(r"\(.*?\)", normalized_level)
+    suffix = f" {paren_match.group(0)}" if paren_match else ""
+
     if end_level is not None:
         if end_level < level or end_level > config.max_level:
             raise ValueError(
                 f"{normalized_country} school level must be {config.term} "
                 f"{config.min_level}-{config.max_level}"
             )
-        return f"{term} {level}–{end_level}"
+        return f"{term} {level}–{end_level}{suffix}"
 
-    return f"{term} {level}"
+    return f"{term} {level}{suffix}"
 
 
 def schooling_options() -> List[Dict]:
