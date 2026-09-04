@@ -8,15 +8,17 @@ from app.models.user import validate_new_password
 class OrgStudentCreate(BaseModel):
     """
     A single student added manually from the organization portal.
-    Only name / email / password are required — everything else is optional,
-    mirroring the solo student registration form.
+    Name, email, password, country and year_group are required — a student
+    without a year_group can't be placed in a level, so it can never auto-
+    receive a level-targeted quiz. Everything else (state, city, phone) stays
+    optional.
     """
     first_name: str
     last_name: str
     email: EmailStr
     password: str
-    year_group: Optional[str] = None
-    country: Optional[str] = None
+    country: str
+    year_group: str
     state: Optional[str] = None
     city: Optional[str] = None
     phone: Optional[str] = None
@@ -27,10 +29,8 @@ class OrgStudentCreate(BaseModel):
 
     @model_validator(mode="after")
     def _normalize(self):
-        if self.country:
-            self.country = normalize_country(self.country)
-        if self.country and self.year_group:
-            self.year_group = normalize_school_level(self.country, self.year_group)
+        self.country = normalize_country(self.country)
+        self.year_group = normalize_school_level(self.country, self.year_group)
         self.level = extract_level(self.year_group)
         return self
 

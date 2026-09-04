@@ -74,12 +74,19 @@ class QuizCreate(BaseModel):
     title: str
     description: Optional[str] = None
 
-    # Level / audience — e.g. "Beginner", "Intermediate", "Advanced"
+    # Country-agnostic level (e.g. "Novas") this quiz targets. When provided,
+    # the quiz is automatically assigned to every student at that level
+    # immediately after creation.
     level: Optional[str] = None
 
-    # Year group for auto-assignment — e.g. "Grade 4 (Cadets)", "Year 7"
-    # When provided, the quiz is automatically assigned to all students in
-    # that year group immediately after creation.
+    # Solo-only: narrows a level-targeted quiz to students who registered
+    # under this admin-managed session (e.g. "October"). Leave unset to reach
+    # every student at the level regardless of which session they registered
+    # under.
+    session: Optional[str] = None
+
+    # Legacy year_group auto-assignment — superseded by `level`, kept for any
+    # caller that still sends it.
     year_group: Optional[str] = None
 
     # Access control

@@ -57,6 +57,10 @@ async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(vie
         "quiz_id": submission.quiz_id,
         "student_id": submission.student_id,
         "student_name": student.get("name") if student else None,
+        # Denormalized so results still show a real title even if the quiz is
+        # later deleted — the same reasoning as the other denormalized fields
+        # below (student_name, country, state, ...).
+        "quiz_title": quiz.get("title"),
         "answers": answers,
         "time_taken": submission.time_taken,
         "warnings": submission.warnings,

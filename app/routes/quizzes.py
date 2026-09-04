@@ -131,6 +131,8 @@ async def create_quiz(quiz: QuizCreate):
     quiz_id = str(result.inserted_id)
 
     # Auto-assign to the specified year_group immediately after creation.
+    # Legacy path — superseded by level below, kept for any caller that still
+    # sends year_group.
     year_group = quiz.year_group
     if year_group and year_group.strip():
         assignment = {
@@ -142,10 +144,28 @@ async def create_quiz(quiz: QuizCreate):
         }
         await db.quiz_assignments.insert_one(assignment)
 
+    # Auto-assign to the specified level immediately after creation. If a
+    # session is also given, narrow it to solo students who registered under
+    # that session (org students, who have no session, never match a
+    # session-narrowed assignment).
+    level = quiz.level
+    if level and level.strip():
+        level_assignment = {
+            "quiz_id": quiz_id,
+            "target_type": "level",
+            "target_ids": [level.strip()],
+            "assigned_by": "system",
+            "assigned_at": datetime.utcnow().isoformat(),
+        }
+        if quiz.session and quiz.session.strip():
+            level_assignment["session_filter"] = quiz.session.strip()
+        await db.quiz_assignments.insert_one(level_assignment)
+
     return {
         "message": "Quiz Created",
         "quiz_id": quiz_id,
         **({"auto_assigned_to_year_group": year_group.strip()} if year_group and year_group.strip() else {}),
+        **({"auto_assigned_to_level": level.strip()} if level and level.strip() else {}),
     }
 # get all quizzes (paginated)
 @router.get("/")
@@ -274,15 +294,26 @@ async def get_quiz(
                 elif t_type == "year_group" and year_group in t_ids:
                     has_access = True
                     break
-                elif t_type == "level" and level and level in t_ids:
-                    has_access = True
-                    break
+                elif t_type == "level" and level and level in t_ids and not org_id:
+                    # Level-based auto-assignment is solo-only. Organization
+                    # students only gain access via the "organization" branch
+                    # below, once their org is explicitly assigned.
+                    session_filter = assignment.get("session_filter")
+                    if not session_filter or session_filter == session_name:
+                        has_access = True
+                        break
                 elif t_type == "session" and session_name and session_name in t_ids:
                     has_access = True
                     break
                 elif t_type == "organization" and org_id and org_id in t_ids:
-                    has_access = True
-                    break
+                    # An org-target assignment only reaches this student if
+                    # their own level matches the quiz's level — an org has
+                    # students at several levels, and assigning the org
+                    # doesn't broadcast to every level in it.
+                    quiz_level = quiz.get("level")
+                    if not quiz_level or level == quiz_level:
+                        has_access = True
+                        break
                 elif t_type == "group" and student_group_ids.intersection(t_ids):
                     has_access = True
                     break
@@ -328,6 +359,23 @@ async def update_quiz(
             "$set": quiz_data
         }
     )
+
+    # Keep the system-managed level assignment in sync with the edited
+    # level/session — replace it outright rather than patching in place.
+    await db.quiz_assignments.delete_many(
+        {"quiz_id": quiz_id, "target_type": "level", "assigned_by": "system"}
+    )
+    if quiz.level and quiz.level.strip():
+        level_assignment = {
+            "quiz_id": quiz_id,
+            "target_type": "level",
+            "target_ids": [quiz.level.strip()],
+            "assigned_by": "system",
+            "assigned_at": datetime.utcnow().isoformat(),
+        }
+        if quiz.session and quiz.session.strip():
+            level_assignment["session_filter"] = quiz.session.strip()
+        await db.quiz_assignments.insert_one(level_assignment)
 
     return {
         "message": "Quiz Updated"

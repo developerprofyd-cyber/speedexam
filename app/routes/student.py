@@ -73,7 +73,7 @@ async def _build_student_result_rows(student_id: str, is_admin: bool = True):
             "student_id": submission["student_id"],
             "student_name": student_name,
             # "quiz_id": submission["quiz_id"],
-            "quiz_title": quiz.get("title") if quiz else None,
+            "quiz_title": submission.get("quiz_title") or (quiz.get("title") if quiz else None),
             "score": submission.get("score", 0),
             "percentage": submission.get("percentage", 0),
             "time_taken": submission.get("time_taken", 0),
@@ -564,7 +564,10 @@ async def student_results(student_id: str, is_admin: bool = Depends(viewer_is_ad
         if qid not in quiz_cache:
             quiz_cache[qid] = await db.quizzes.find_one({"_id": ObjectId(qid)})
         quiz = quiz_cache[qid]
-        submission["quiz_title"] = quiz.get("title") if quiz else None
+        # Prefer the title captured at submission time — it survives the quiz
+        # later being deleted. Only fall back to a live lookup for older
+        # submissions recorded before that was captured.
+        submission["quiz_title"] = submission.get("quiz_title") or (quiz.get("title") if quiz else None)
         if not is_admin:
             redact_result(submission, quiz)
         results.append(submission)
@@ -829,8 +832,17 @@ async def dashboard(student_id: str):
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
-    if level:
-        or_conds.append({"target_type": "level", "target_ids": {"$in": [level]}})
+    if level and not org_id:
+        # Level-based auto-assignment is solo-only. Organization students only
+        # gain access once their org is explicitly assigned (below), and even
+        # then only if their own level matches the quiz's level.
+        or_conds.append({
+            "target_type": "level",
+            "target_ids": {"$in": [level]},
+            # A level assignment created with a session_filter only reaches
+            # solo students who registered under that exact session.
+            "session_filter": {"$in": [None, session_name]},
+        })
     if session_name:
         or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
     if org_id:
@@ -847,7 +859,22 @@ async def dashboard(student_id: str):
     if group_ids:
         or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
 
-    matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+    assignments = await db.quiz_assignments.find(
+        {"$or": or_conds}, {"quiz_id": 1, "target_type": 1}
+    ).to_list(length=None)
+    org_gated_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") == "organization"}
+    matching_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
+
+    if org_gated_quiz_ids:
+        # An organization-target assignment reaches this student only if the
+        # quiz's own level matches theirs — an org has students at several
+        # levels, and assigning the org doesn't broadcast to every level.
+        org_gated_oids = [ObjectId(qid) for qid in org_gated_quiz_ids if ObjectId.is_valid(qid)]
+        async for q in db.quizzes.find({"_id": {"$in": org_gated_oids}}, {"level": 1}):
+            if not q.get("level") or q.get("level") == level:
+                matching_quiz_ids.add(str(q["_id"]))
+
+    matching_quiz_ids = list(matching_quiz_ids)
 
     submitted_quiz_ids = set(await db.submissions.distinct(
         "quiz_id",
@@ -897,8 +924,17 @@ async def available_quizzes(student_id: str):
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
-    if level:
-        or_conds.append({"target_type": "level", "target_ids": {"$in": [level]}})
+    if level and not org_id:
+        # Level-based auto-assignment is solo-only. Organization students only
+        # gain access once their org is explicitly assigned (below), and even
+        # then only if their own level matches the quiz's level.
+        or_conds.append({
+            "target_type": "level",
+            "target_ids": {"$in": [level]},
+            # A level assignment created with a session_filter only reaches
+            # solo students who registered under that exact session.
+            "session_filter": {"$in": [None, session_name]},
+        })
     if session_name:
         or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
     if org_id:
@@ -915,7 +951,22 @@ async def available_quizzes(student_id: str):
     if group_ids:
         or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
 
-    matching_quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
+    assignments = await db.quiz_assignments.find(
+        {"$or": or_conds}, {"quiz_id": 1, "target_type": 1}
+    ).to_list(length=None)
+    org_gated_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") == "organization"}
+    matching_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
+
+    if org_gated_quiz_ids:
+        # An organization-target assignment reaches this student only if the
+        # quiz's own level matches theirs — an org has students at several
+        # levels, and assigning the org doesn't broadcast to every level.
+        org_gated_oids = [ObjectId(qid) for qid in org_gated_quiz_ids if ObjectId.is_valid(qid)]
+        async for q in db.quizzes.find({"_id": {"$in": org_gated_oids}}, {"level": 1}):
+            if not q.get("level") or q.get("level") == level:
+                matching_quiz_ids.add(str(q["_id"]))
+
+    matching_quiz_ids = list(matching_quiz_ids)
 
     submitted_quiz_ids = set(await db.submissions.distinct(
         "quiz_id",
