@@ -41,6 +41,7 @@ _COUNTRY_ALIASES = {
     "ireland": "Ireland",
     "republic of ireland": "Ireland",
     "australia": "Australia",
+    "au": "Australia",
     "canada": "Canada",
     "ca": "Canada",
     "new zealand": "New Zealand",
