@@ -9,7 +9,7 @@ from io import BytesIO, StringIO
 import csv
 import re
 from app.models.user import UserCreate
-from app.core.security import hash_password, viewer_is_admin
+from app.core.security import get_current_admin, hash_password, viewer_is_admin
 from app.core.schooling import normalize_school_level, schooling_options, extract_level
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
@@ -458,6 +458,33 @@ async def get_student(student_id: str):
     return student
 
 
+@router.delete("/{student_id}")
+async def delete_student(student_id: str, admin: dict = Depends(get_current_admin)):
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    has_result = await db.submissions.find_one({"student_id": student_id})
+    if has_result:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This student has quiz results and can no longer be deleted. "
+                "You can suspend them instead."
+            ),
+        )
+
+    await db.users.delete_one({"student_id": student_id, "role": "student"})
+    await db.quiz_attempts.delete_many({"student_id": student_id})
+    await db.groups.update_many({}, {"$pull": {"student_ids": student_id}})
+    await db.quiz_assignments.update_many(
+        {"target_type": "individual"},
+        {"$pull": {"target_ids": student_id}},
+    )
+
+    return {"message": "Student deleted"}
+
+
 @router.get("/organization/{org_id}")
 async def get_org_students(org_id: str):
 
@@ -495,10 +522,13 @@ async def get_students_by_year_group(
 
 
 @router.put("/suspend/{student_id}")
-async def suspend_student(student_id: str):
+async def suspend_student(student_id: str, admin: dict = Depends(get_current_admin)):
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
 
     await db.users.update_one(
-        {"student_id": student_id},
+        {"student_id": student_id, "role": "student"},
         {
             "$set": {
                 "status": "suspended"
@@ -512,10 +542,13 @@ async def suspend_student(student_id: str):
 
 
 @router.put("/activate/{student_id}")
-async def activate_student(student_id: str):
+async def activate_student(student_id: str, admin: dict = Depends(get_current_admin)):
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
 
     await db.users.update_one(
-        {"student_id": student_id},
+        {"student_id": student_id, "role": "student"},
         {
             "$set": {
                 "status": "active"

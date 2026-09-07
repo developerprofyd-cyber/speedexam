@@ -799,6 +799,7 @@ async def student_forgot_password(payload: ForgotPasswordRequest):
 
     # Don't leak whether the email exists
     if not user:
+        print(f"[PASSWORD RESET OTP] No student account found for: {payload.email}")
         return {"message": "If an account with that email exists, an OTP has been sent."}
 
     otp = f"{random.randint(1000, 9999)}"
@@ -813,6 +814,7 @@ async def student_forgot_password(payload: ForgotPasswordRequest):
             }
         }
     )
+    print(f"[PASSWORD RESET OTP] {user['email']}: {otp}")
 
     try:
         await asyncio.to_thread(
@@ -852,10 +854,13 @@ async def unified_forgot_password(payload: ForgotPasswordRequest):
             {"_id": account["_id"]},
             {"$set": {"reset_otp": otp, "reset_otp_expiry": datetime.utcnow() + timedelta(minutes=5)}}
         )
+        print(f"[PASSWORD RESET OTP] {email}: {otp}")
         try:
             await asyncio.to_thread(send_otp_email, email, otp, display_name)
         except Exception as e:
             print(f"[EMAIL ERROR] {email}: {e}")
+    else:
+        print(f"[PASSWORD RESET OTP] No account found for: {email}")
 
     return {"message": "If an account with that email exists, an OTP has been sent."}
 
@@ -950,6 +955,7 @@ async def organization_forgot_password(payload: OrganizationForgotPasswordReques
     org = await db.organizations.find_one({"contact_email": payload.contact_email})
 
     if not org:
+        print(f"[PASSWORD RESET OTP] No organization account found for: {payload.contact_email}")
         return {"message": "If an organization with that email exists, an OTP has been sent."}
 
     otp = f"{random.randint(1000, 9999)}"
@@ -959,6 +965,7 @@ async def organization_forgot_password(payload: OrganizationForgotPasswordReques
         {"_id": org["_id"]},
         {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
     )
+    print(f"[PASSWORD RESET OTP] {org['contact_email']}: {otp}")
 
     try:
         await asyncio.to_thread(
@@ -1006,6 +1013,7 @@ async def admin_forgot_password(payload: ForgotPasswordRequest):
     admin = await db.users.find_one({"email": payload.email, "role": "admin"})
 
     if not admin:
+        print(f"[PASSWORD RESET OTP] No admin account found for: {payload.email}")
         return {"message": "If an account with that email exists, an OTP has been sent."}
 
     otp = f"{random.randint(1000, 9999)}"
@@ -1015,6 +1023,7 @@ async def admin_forgot_password(payload: ForgotPasswordRequest):
         {"_id": admin["_id"]},
         {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
     )
+    print(f"[PASSWORD RESET OTP] {admin['email']}: {otp}")
 
     try:
         await asyncio.to_thread(
