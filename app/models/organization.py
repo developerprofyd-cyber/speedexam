@@ -1,5 +1,5 @@
-from pydantic import BaseModel, EmailStr, field_validator, model_validator
-from typing import Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from typing import List, Optional
 
 from app.core.schooling import normalize_country, normalize_school_level, extract_level
 from app.models.user import validate_new_password
@@ -71,6 +71,11 @@ class OrgQuizSchedule(BaseModel):
     opens_at: str                           # ISO datetime "2026-09-10T09:00:00"
     closes_at: Optional[str] = None
     notify: bool = True                     # email affected students
+
+
+class LicenceChange(BaseModel):
+    """Grant or revoke licences for a batch of the organization's students."""
+    student_ids: List[str] = Field(..., min_length=1, max_length=1000)
 
 
 class OrganizationRegister(BaseModel):

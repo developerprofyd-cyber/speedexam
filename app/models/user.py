@@ -1,4 +1,4 @@
-from datetime import date as DateType, time as TimeType
+from datetime import date as DateType, time as TimeType, datetime as DateTimeType
 from pydantic import BaseModel, EmailStr, field_validator, model_validator
 from typing import Optional
 from app.core.schooling import normalize_country, normalize_school_level, extract_level
@@ -106,6 +106,43 @@ class BulkStudentEntry(BaseModel):
     @property
     def full_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+
+class StudentProfileUpdate(BaseModel):
+    """Fields a student may change about their own profile from the portal."""
+    name: Optional[str] = None
+    phone: Optional[str] = None
+    country: Optional[str] = None
+    state: Optional[str] = None
+    city: Optional[str] = None
+    year_group: Optional[str] = None
+    # Profile picture: a data: URI (client resizes it small) or a hosted URL.
+    # An empty string clears the picture.
+    image: Optional[str] = None
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not v.strip():
+            raise ValueError("Name cannot be blank.")
+        return v.strip() if v else v
+
+    @field_validator("image")
+    @classmethod
+    def _image_ok(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return v
+        if not (v.startswith("data:image/") or v.startswith("http://") or v.startswith("https://")):
+            raise ValueError("Image must be an uploaded picture or a valid URL.")
+        if len(v) > 600_000:
+            raise ValueError("Image is too large — please choose a smaller picture.")
+        return v
+
+
+class StudentQuizScheduleCreate(BaseModel):
+    """A solo student booking their own start time for an assigned quiz."""
+    quiz_id: str
+    scheduled_start: DateTimeType
 
 
 class OTPVerify(BaseModel):

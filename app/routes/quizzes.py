@@ -21,7 +21,12 @@ from app.models.quiz import (
 )
 from app.models.quiz_assignment import QuizAssignmentCreate
 from app.services.results_visibility import results_meta
-from app.services.quiz_schedule import org_window, overlay_window
+from app.services.quiz_schedule import (
+    org_window,
+    overlay_window,
+    student_window,
+    overlay_student_window,
+)
 
 router = APIRouter(
     prefix="/quizzes",
@@ -233,8 +238,37 @@ async def get_quiz(
             student = await db.users.find_one({"student_id": student_id})
             if not student:
                 raise HTTPException(status_code=404, detail="Student not found")
-            window = await org_window(quiz["_id"], student.get("organization_id"))
-            quiz = overlay_window(quiz, window)
+            student_org_id = student.get("organization_id")
+            if student_org_id:
+                # Organization students must hold one of their school's licences.
+                if student.get("licensed") is False:
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "licence_required",
+                            "message": (
+                                "Your school hasn't activated your account for quizzes yet. "
+                                "Please ask your coordinator to assign you a licence."
+                            ),
+                        },
+                    )
+                window = await org_window(quiz["_id"], student_org_id)
+                quiz = overlay_window(quiz, window)
+            else:
+                # Solo students must hold their own paid annual access.
+                if student.get("subscription_status") != "active":
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "payment_required",
+                            "message": (
+                                "Activate your Quest X access from the Billing page "
+                                "to unlock quizzes."
+                            ),
+                        },
+                    )
+                s_window = await student_window(quiz["_id"], student_id)
+                quiz = overlay_student_window(quiz, s_window)
 
         opens_at = quiz.get("access_opens")
         closes_at = quiz.get("access_closes")

@@ -51,6 +51,7 @@ async def create_pending_student(
     organization_name: str | None = None,
     send_email: bool = True,
     require_verification: bool = True,
+    licensed: bool = True,
 ) -> dict:
     """
     Create a student account.
@@ -59,6 +60,9 @@ async def create_pending_student(
       unverified and an OTP email is sent — they verify on first login.
     - require_verification=False (organization-added): account is `active` and
       verified immediately; no OTP is generated or emailed.
+    - licensed: for organization students, whether this student holds one of
+      the org's paid licences. Org students are added unlicensed and the
+      coordinator assigns licences to them from the roster.
     """
     email = email.strip().lower()
     student_type = "organization" if organization_id else "solo"
@@ -81,6 +85,7 @@ async def create_pending_student(
         "phone_number": phone_number,
         "organization_id": organization_id,
         "organization_name": organization_name,
+        "licensed": licensed,
         "created_at": datetime.utcnow(),
     }
 
@@ -112,16 +117,22 @@ def student_public(user: dict) -> dict:
         "last_name": user.get("last_name"),
         "name": user.get("name"),
         "email": user["email"],
+        "image_url": user.get("image_url"),
         "phone_number": user.get("phone_number"),
+        "phone": user.get("phone"),
         "date": user.get("date"),
         "time": user.get("time"),
         "student_type": user.get("student_type", "solo"),
         "year_group": user.get("year_group"),
         "level": user.get("level"),
+        "session": user.get("session"),
         "country": user.get("country"),
         "state": user.get("state"),
         "city": user.get("city"),
         "organization_id": user.get("organization_id"),
         "organization_name": user.get("organization_name"),
         "status": user.get("status", "active"),
+        "subscription_status": user.get("subscription_status", "inactive"),
+        # Org students need a licence from their school to open quizzes.
+        "licensed": user.get("licensed", True) is not False or not user.get("organization_id"),
     }

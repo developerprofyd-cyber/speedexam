@@ -10,6 +10,7 @@ nothing, so this is safe to run on every startup and safe to run by hand.
 Nothing here is a UNIQUE index. The application already guards inserts with
 explicit `find_one` checks, and a unique index built on top of pre-existing
 duplicate data would fail. Adding uniqueness is a separate, deliberate step.
+
 """
 
 import logging

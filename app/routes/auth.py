@@ -462,34 +462,13 @@ async def register_organization_students_csv(
             "phone": student.phone,
             "phone_number": student.phone_number,
             # Organization-added students are active immediately — no OTP.
+            # They join unlicensed; the coordinator assigns licences from the
+            # roster afterwards. No licence gate on import.
             "status": "active",
             "is_verified": True,
+            "licensed": False,
             "created_at": datetime.utcnow()
         })
-
-    # ── Licence check — can't import more students than paid-for seats ────────
-    org_oid = str(organization_doc["_id"])
-    seats_total = int(organization_doc.get("seats_total", 0) or 0)
-    seats_used = await db.users.count_documents({
-        "role": "student", "organization_id": org_oid, "status": {"$ne": "deleted"},
-    })
-    seats_available = max(0, seats_total - seats_used)
-    if len(to_insert) > seats_available:
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "code": "insufficient_licences",
-                "message": (
-                    f"This upload has {len(to_insert)} new students but you only have "
-                    f"{seats_available} licence(s) left. Buy "
-                    f"{len(to_insert) - seats_available} more before importing."
-                ),
-                "seats_total": seats_total,
-                "seats_used": seats_used,
-                "seats_available": seats_available,
-                "needed": len(to_insert) - seats_available,
-            },
-        )
 
     inserted_ids = []
     if to_insert:

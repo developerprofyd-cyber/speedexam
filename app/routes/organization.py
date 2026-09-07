@@ -11,7 +11,7 @@ from app.core.config import settings
 from app.core.email import send_student_welcome_email, send_quiz_schedule_email
 from app.core.security import get_current_org, hash_password
 from app.database.mongodb import db
-from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizSchedule
+from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizSchedule, LicenceChange
 from app.services.scoring import is_correct_answer
 from app.services.student_accounts import create_pending_student
 from app.services.results_visibility import results_visible
@@ -54,38 +54,25 @@ def _serialize(doc: dict) -> dict:
     return doc
 
 
+# A student "holds a licence" unless licensed is explicitly False. Students
+# created before licences were assignable have no `licensed` field and are
+# grandfathered in as licensed.
+_LICENSED_FILTER = {"licensed": {"$ne": False}}
+
+
 async def _seat_status(org_id: str) -> dict:
     org = await db.organizations.find_one({"_id": ObjectId(org_id)})
     seats_total = int((org or {}).get("seats_total", 0) or 0)
-    seats_used = await db.users.count_documents({
-        "role": "student", "organization_id": org_id, "status": {"$ne": "deleted"},
-    })
+    base = {"role": "student", "organization_id": org_id, "status": {"$ne": "deleted"}}
+    seats_used = await db.users.count_documents({**base, **_LICENSED_FILTER})
+    unlicensed = await db.users.count_documents({**base, "licensed": False})
     return {
         "seats_total": seats_total,
         "seats_used": seats_used,
         "seats_available": max(0, seats_total - seats_used),
         "over_allocated": max(0, seats_used - seats_total),
+        "unlicensed": unlicensed,
     }
-
-
-async def _assert_seats_available(org_id: str, adding: int = 1) -> dict:
-    """Block adding students beyond the paid licence count."""
-    s = await _seat_status(org_id)
-    if s["seats_used"] + adding > s["seats_total"]:
-        short = s["seats_used"] + adding - s["seats_total"]
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "code": "insufficient_licences",
-                "message": (
-                    f"You have {s['seats_available']} student licence(s) left. "
-                    f"Buy {short} more licence(s) before adding these students."
-                ),
-                **s,
-                "needed": short,
-            },
-        )
-    return s
 
 
 async def _quiz_visibility_map(quiz_ids) -> dict:
@@ -222,6 +209,9 @@ async def org_students(
         # Remove sensitive field
         student.pop("password", None)
         student.pop("otp", None)
+        # Normalise the licence flag so the client always gets a boolean
+        # (grandfathered students have no field and count as licensed).
+        student["licensed"] = student.get("licensed", True) is not False
         students.append(student)
 
     return students
@@ -230,15 +220,15 @@ async def org_students(
 @router.post("/students", status_code=201)
 async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_current_org)):
     """
-    Add one student manually. Consumes one student licence. The student is
-    active immediately (no OTP) and gets a welcome email.
+    Add one student manually. There is no licence gate on adding — the student
+    joins the roster *unlicensed* and the coordinator assigns a licence to
+    them separately. The student is active immediately (no OTP) and gets a
+    welcome email.
     """
     org_id = _org_id_from_token(org)
     email = payload.email.strip().lower()
     if await db.users.find_one({"email": email}):
         raise HTTPException(status_code=400, detail="A user with this email already exists")
-
-    await _assert_seats_available(org_id, adding=1)
 
     doc = await create_pending_student(
         first_name=payload.first_name.strip(),
@@ -255,6 +245,7 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
         organization_name=org.get("organization_name"),
         send_email=False,
         require_verification=False,
+        licensed=False,
     )
 
     # Welcome email (in addition to the OTP verification email)
@@ -271,12 +262,91 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
 
     seats = await _seat_status(org_id)
     return {
-        "message": "Student added — they can sign in right away.",
+        "message": "Student added. Assign them a licence from the roster to activate quiz access.",
         "student_id": doc["student_id"],
         "email": doc["email"],
         "name": doc["name"],
         "year_group": doc["year_group"],
+        "licensed": False,
         "seats": seats,
+    }
+
+
+# ─── Licences ────────────────────────────────────────────────────────────────
+# The coordinator holds a pool of paid licences (seats_total) and hands them
+# out to students on the roster. Only a licensed student can open a quiz.
+
+@router.get("/licences")
+async def org_licence_status(org: dict = Depends(get_current_org)):
+    """Current seat accounting for this organization."""
+    return await _seat_status(_org_id_from_token(org))
+
+
+@router.post("/licences/grant")
+async def org_grant_licences(payload: LicenceChange, org: dict = Depends(get_current_org)):
+    """Assign a licence to each of the given students, capped at seats_total."""
+    org_id = _org_id_from_token(org)
+    ids = list(dict.fromkeys(payload.student_ids))
+    if not ids:
+        raise HTTPException(status_code=400, detail="No students selected")
+
+    # Only students of this org that aren't already licensed count as "new".
+    to_grant = [
+        s["student_id"]
+        async for s in db.users.find(
+            {"student_id": {"$in": ids}, "organization_id": org_id,
+             "role": "student", "status": {"$ne": "deleted"}, "licensed": False},
+            {"student_id": 1},
+        )
+    ]
+
+    seats = await _seat_status(org_id)
+    if seats["seats_used"] + len(to_grant) > seats["seats_total"]:
+        short = seats["seats_used"] + len(to_grant) - seats["seats_total"]
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "insufficient_licences",
+                "message": (
+                    f"You have {seats['seats_available']} licence(s) to assign but "
+                    f"selected {len(to_grant)}. Buy {short} more, or select fewer students."
+                ),
+                **seats,
+                "needed": short,
+            },
+        )
+
+    if to_grant:
+        await db.users.update_many(
+            {"student_id": {"$in": to_grant}, "organization_id": org_id},
+            {"$set": {"licensed": True, "updated_at": datetime.utcnow()}},
+        )
+
+    return {
+        "message": f"{len(to_grant)} licence(s) assigned.",
+        "granted": len(to_grant),
+        "seats": await _seat_status(org_id),
+    }
+
+
+@router.post("/licences/revoke")
+async def org_revoke_licences(payload: LicenceChange, org: dict = Depends(get_current_org)):
+    """Take a licence back from each of the given students, freeing the seat."""
+    org_id = _org_id_from_token(org)
+    ids = list(dict.fromkeys(payload.student_ids))
+    if not ids:
+        raise HTTPException(status_code=400, detail="No students selected")
+
+    result = await db.users.update_many(
+        {"student_id": {"$in": ids}, "organization_id": org_id, "role": "student",
+         "licensed": {"$ne": False}},
+        {"$set": {"licensed": False, "updated_at": datetime.utcnow()}},
+    )
+
+    return {
+        "message": f"{result.modified_count} licence(s) freed.",
+        "revoked": result.modified_count,
+        "seats": await _seat_status(org_id),
     }
 
 

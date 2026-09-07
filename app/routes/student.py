@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Query
@@ -8,9 +8,14 @@ from bson import ObjectId
 from io import BytesIO, StringIO
 import csv
 import re
-from app.models.user import UserCreate
+from app.models.user import UserCreate, StudentProfileUpdate, StudentQuizScheduleCreate
 from app.core.security import get_current_admin, hash_password, viewer_is_admin
-from app.core.schooling import normalize_school_level, schooling_options, extract_level
+from app.core.schooling import (
+    normalize_country,
+    normalize_school_level,
+    schooling_options,
+    extract_level,
+)
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
 from fastapi import Depends
@@ -360,6 +365,8 @@ async def get_students(
     search: Optional[str] = Query(None, description="matches name, email or student_id"),
     year_group: Optional[str] = Query(None),
     status: Optional[str] = Query(None, description="active | suspended"),
+    student_type: Optional[str] = Query(None, description="solo | organization"),
+    organization_id: Optional[str] = Query(None, description="restrict to one organization's students"),
 ):
     """
     Paginated student directory.
@@ -372,6 +379,10 @@ async def get_students(
         query["year_group"] = year_group
     if status:
         query["status"] = status
+    if student_type in ("solo", "organization"):
+        query["student_type"] = student_type
+    if organization_id:
+        query["organization_id"] = organization_id
     if search and search.strip():
         rx = {"$regex": re.escape(search.strip()), "$options": "i"}
         query["$or"] = [{"name": rx}, {"email": rx}, {"student_id": rx}]
@@ -418,6 +429,14 @@ async def get_students(
         student["total_score"] = total_score
         student["average_score"] = round(average_score, 2)
         student["total_submissions"] = total_submissions
+
+        # "Paid" means the student can actually sit quizzes:
+        #  - solo: they bought their own annual access
+        #  - organization: their school assigned them one of its licences
+        if student.get("organization_id"):
+            student["paid"] = student.get("licensed", True) is not False
+        else:
+            student["paid"] = student.get("subscription_status") == "active"
 
     return {
         "items": students,
@@ -929,13 +948,30 @@ async def dashboard(student_id: str):
         {"student_id": student_id}
     )
 
+    subscription_status = student.get("subscription_status", "inactive")
+    # Who may actually open a quiz:
+    #  - org students: their school assigned them a licence
+    #  - solo students: they bought their own annual access
+    if org_id:
+        can_take_quizzes = student.get("licensed", True) is not False
+    else:
+        can_take_quizzes = subscription_status == "active"
+
     return {
         "student_name": student["name"],
         "student_type": student["student_type"],
         "year_group": year_group,
+        "level": level,
         "available_quizzes": available_quizzes,
         "quizzes_attempted": attempted,
-        "status": student["status"]
+        "status": student["status"],
+        "subscription_status": subscription_status,
+        "can_take_quizzes": can_take_quizzes,
+        # Org students need a licence from their school to open quizzes.
+        "licensed": (
+            student.get("licensed", True) is not False
+            or not student.get("organization_id")
+        ),
     }
 
 
@@ -1013,8 +1049,15 @@ async def available_quizzes(student_id: str):
         except:
             pass
 
-    from app.services.quiz_schedule import org_windows_for_org, overlay_window
+    from app.services.quiz_schedule import (
+        org_windows_for_org,
+        overlay_window,
+        student_windows_for_student,
+        overlay_student_window,
+    )
     org_windows = await org_windows_for_org(org_id) if org_id else {}
+    # Solo students can book their own start time per quiz.
+    student_windows = {} if org_id else await student_windows_for_student(student_id)
 
     quizzes = []
     async for quiz in db.quizzes.find(
@@ -1023,8 +1066,258 @@ async def available_quizzes(student_id: str):
         quiz["_id"] = str(quiz["_id"])
         quiz["submitted"] = quiz["_id"] in submitted_quiz_ids
         quiz = overlay_window(quiz, org_windows.get(quiz["_id"]))
+        sched = student_windows.get(quiz["_id"])
+        quiz = overlay_student_window(quiz, sched)
+        if sched:
+            quiz["scheduled_start"] = sched.get("access_opens")
         quizzes.append(quiz)
     return quizzes
+
+
+# ==================================================
+# STUDENT SELF-SERVICE: PROFILE + QUIZ SCHEDULING
+# ==================================================
+
+async def _assigned_quiz_ids_for_student(student: dict) -> set:
+    """Quiz ids currently assigned to this student — same rules as the dashboard."""
+    student_id = student.get("student_id")
+    year_group = student.get("year_group")
+    org_id = student.get("organization_id")
+    user_id = str(student.get("_id"))
+    level = student.get("level") or extract_level(year_group)
+    session_name = student.get("session")
+
+    or_conds = [{"target_type": "everyone"}]
+    if year_group:
+        or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
+    if level and not org_id:
+        or_conds.append({
+            "target_type": "level",
+            "target_ids": {"$in": [level]},
+            "session_filter": {"$in": [None, session_name]},
+        })
+    if session_name:
+        or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
+    if org_id:
+        or_conds.append({"target_type": "organization", "target_ids": {"$in": [org_id]}})
+    or_conds.append({"target_type": "individual", "target_ids": {"$in": [student_id, user_id]}})
+
+    group_ids = [
+        str(gid)
+        for gid in await db.groups.distinct("_id", {"student_ids": {"$in": [student_id, user_id]}})
+    ]
+    if group_ids:
+        or_conds.append({"target_type": "group", "target_ids": {"$in": group_ids}})
+
+    assignments = await db.quiz_assignments.find(
+        {"$or": or_conds}, {"quiz_id": 1, "target_type": 1}
+    ).to_list(length=None)
+    org_gated = {a["quiz_id"] for a in assignments if a.get("target_type") == "organization"}
+    matching = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
+    if org_gated:
+        oids = [ObjectId(q) for q in org_gated if ObjectId.is_valid(q)]
+        async for q in db.quizzes.find({"_id": {"$in": oids}}, {"level": 1}):
+            if not q.get("level") or q.get("level") == level:
+                matching.add(str(q["_id"]))
+    return matching
+
+
+def _parse_dt(value) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            return None
+    return None
+
+
+def _schedule_close(quiz: dict, start: datetime) -> datetime:
+    """When a booked start should close: the quiz's own deadline if it's later,
+    else the chosen start plus the quiz duration (+30 min grace, min 2h)."""
+    own_close = _parse_dt(quiz.get("access_closes"))
+    if own_close and own_close > start:
+        return own_close
+    minutes = 120
+    if quiz.get("timer_mode") == "overall":
+        try:
+            minutes = max(int(str(quiz.get("timer_value")).strip()) + 30, 30)
+        except (TypeError, ValueError):
+            minutes = 120
+    return start + timedelta(minutes=minutes)
+
+
+@router.put("/{student_id}/profile")
+async def update_student_profile(student_id: str, payload: StudentProfileUpdate):
+    """A student edits their own contact details / year group from the portal."""
+    from app.services.student_accounts import student_public
+
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    updates: dict = {}
+    if payload.name is not None:
+        updates["name"] = payload.name
+        parts = payload.name.split(" ", 1)
+        updates["first_name"] = parts[0]
+        updates["last_name"] = parts[1].strip() if len(parts) > 1 else ""
+    if payload.phone is not None:
+        updates["phone"] = payload.phone.strip() or None
+    if payload.state is not None:
+        updates["state"] = payload.state.strip() or None
+    if payload.city is not None:
+        updates["city"] = payload.city.strip() or None
+    if payload.image is not None:
+        updates["image_url"] = payload.image or None
+
+    country = student.get("country")
+    if payload.country is not None:
+        normalized = normalize_country(payload.country)
+        if not normalized:
+            raise HTTPException(status_code=400, detail="Unsupported country.")
+        country = normalized
+        updates["country"] = normalized
+
+    year_group_source = payload.year_group if payload.year_group is not None else (
+        student.get("year_group") if payload.country is not None else None
+    )
+    if year_group_source:
+        try:
+            yg = normalize_school_level(country, year_group_source)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        updates["year_group"] = yg
+        updates["level"] = extract_level(yg)
+
+    if not updates:
+        return {"message": "Nothing to update", "student": student_public(student)}
+
+    updates["updated_at"] = datetime.utcnow()
+    await db.users.update_one({"student_id": student_id}, {"$set": updates})
+    fresh = await db.users.find_one({"student_id": student_id})
+    return {"message": "Profile updated", "student": student_public(fresh)}
+
+
+@router.get("/{student_id}/schedules")
+async def list_student_schedules(student_id: str):
+    """Solo students only — quizzes assigned to them and any start time they've booked."""
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    if student.get("organization_id"):
+        return []
+
+    schedules = {
+        s["quiz_id"]: s
+        async for s in db.student_quiz_schedules.find({"student_id": student_id})
+    }
+    submitted = set(await db.submissions.distinct("quiz_id", {"student_id": student_id}))
+    quiz_ids = await _assigned_quiz_ids_for_student(student)
+
+    out = []
+    for qid in quiz_ids:
+        if not ObjectId.is_valid(qid):
+            continue
+        quiz = await db.quizzes.find_one(
+            {"_id": ObjectId(qid)},
+            {"title": 1, "access_opens": 1, "access_closes": 1},
+        )
+        if not quiz:
+            continue
+        sch = schedules.get(qid)
+
+        def _iso(v):
+            return v.isoformat() if isinstance(v, datetime) else v
+
+        out.append({
+            "quiz_id": qid,
+            "quiz_title": quiz.get("title"),
+            "default_opens_at": quiz.get("access_opens"),
+            "default_closes_at": quiz.get("access_closes"),
+            "scheduled_start": _iso(sch.get("opens_at")) if sch else None,
+            "scheduled_close": _iso(sch.get("closes_at")) if sch else None,
+            "is_scheduled": bool(sch),
+            "submitted": qid in submitted,
+        })
+    out.sort(key=lambda q: (q["submitted"], not q["is_scheduled"], q["quiz_title"] or ""))
+    return out
+
+
+@router.post("/{student_id}/schedules")
+async def set_student_schedule(student_id: str, payload: StudentQuizScheduleCreate):
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    if student.get("organization_id"):
+        raise HTTPException(status_code=403, detail="Your school sets your quiz times.")
+
+    if not ObjectId.is_valid(payload.quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid quiz id")
+    quiz = await db.quizzes.find_one({"_id": ObjectId(payload.quiz_id)})
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    assigned = await _assigned_quiz_ids_for_student(student)
+    if payload.quiz_id not in assigned:
+        raise HTTPException(status_code=403, detail="This quiz isn't assigned to you.")
+
+    if await db.submissions.find_one({"student_id": student_id, "quiz_id": payload.quiz_id}):
+        raise HTTPException(status_code=409, detail="You've already taken this quiz.")
+
+    start = payload.scheduled_start
+    if start.tzinfo is not None:
+        start = start.replace(tzinfo=None)
+    now = datetime.utcnow()
+    if start <= now + timedelta(minutes=1):
+        raise HTTPException(status_code=400, detail="Pick a start time in the future.")
+
+    own_open = _parse_dt(quiz.get("access_opens"))
+    if own_open and start < own_open:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This quiz isn't open until {own_open.isoformat()}.",
+        )
+    own_close = _parse_dt(quiz.get("access_closes"))
+    if own_close and start >= own_close:
+        raise HTTPException(status_code=400, detail="That's after this quiz closes.")
+
+    close = _schedule_close(quiz, start)
+    # Stored as ISO strings to match org schedules and quiz.access_opens, so the
+    # string comparisons in get_quiz keep working.
+    start_iso = start.isoformat()
+    close_iso = close.isoformat()
+    await db.student_quiz_schedules.update_one(
+        {"student_id": student_id, "quiz_id": payload.quiz_id},
+        {
+            "$set": {
+                "student_id": student_id,
+                "quiz_id": payload.quiz_id,
+                "opens_at": start_iso,
+                "closes_at": close_iso,
+                "updated_at": now,
+            },
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+    return {
+        "message": "Quiz scheduled",
+        "quiz_id": payload.quiz_id,
+        "scheduled_start": start_iso,
+        "scheduled_close": close_iso,
+    }
+
+
+@router.delete("/{student_id}/schedules/{quiz_id}")
+async def clear_student_schedule(student_id: str, quiz_id: str):
+    res = await db.student_quiz_schedules.delete_one(
+        {"student_id": student_id, "quiz_id": quiz_id}
+    )
+    if not res.deleted_count:
+        raise HTTPException(status_code=404, detail="No schedule set for this quiz")
+    return {"message": "Schedule cleared — the quiz reverts to its normal window."}
 
 
 # ==================================================

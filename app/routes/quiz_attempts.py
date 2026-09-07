@@ -204,6 +204,57 @@ async def start_attempt(payload: StartAttempt):
     """
     quiz = await get_quiz_or_404(payload.quiz_id)
 
+    student = await db.users.find_one({"student_id": payload.student_id})
+    if student:
+        if student.get("organization_id"):
+            # Organization students must hold one of their school's licences.
+            if student.get("licensed") is False:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "licence_required",
+                        "message": (
+                            "Your school hasn't activated your account for quizzes yet. "
+                            "Please ask your coordinator to assign you a licence."
+                        ),
+                    },
+                )
+        else:
+            # Solo students must hold their own paid annual access.
+            if student.get("subscription_status") != "active":
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "payment_required",
+                        "message": (
+                            "Activate your Quest X access from the Billing page "
+                            "to unlock quizzes."
+                        ),
+                    },
+                )
+            # Honour a start time the student booked for this quiz.
+            sched = await db.student_quiz_schedules.find_one({
+                "student_id": payload.student_id,
+                "quiz_id": payload.quiz_id,
+            })
+            opens_at = sched.get("opens_at") if sched else None
+            if isinstance(opens_at, str):
+                try:
+                    opens_at = datetime.fromisoformat(opens_at.replace("Z", ""))
+                except ValueError:
+                    opens_at = None
+            if opens_at and datetime.utcnow() < opens_at:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "scheduled",
+                        "message": (
+                            f"You scheduled this quiz for {opens_at.isoformat()}. "
+                            "Come back then."
+                        ),
+                    },
+                )
+
     # Block if already submitted
     existing_submission = await db.submissions.find_one({
         "quiz_id": payload.quiz_id,

@@ -40,3 +40,42 @@ def overlay_window(quiz: dict, window: dict | None) -> dict:
     q["access_closes"] = window.get("access_closes")
     q["org_scheduled"] = True
     return q
+
+
+# ── Solo student self-scheduling ─────────────────────────────────────────────
+# A solo student can choose their own start time for a quiz that's been assigned
+# to them (stored in `student_quiz_schedules`). For that student only, the chosen
+# window replaces the quiz's own `access_opens` / `access_closes`.
+
+
+async def student_windows_for_student(student_id: str) -> dict[str, dict]:
+    """{ quiz_id: {"access_opens": ..., "access_closes": ...} } for one solo student."""
+    out: dict[str, dict] = {}
+    async for s in db.student_quiz_schedules.find({"student_id": student_id}):
+        out[s["quiz_id"]] = {
+            "access_opens": s.get("opens_at"),
+            "access_closes": s.get("closes_at"),
+        }
+    return out
+
+
+async def student_window(quiz_id, student_id: str | None) -> dict | None:
+    if not student_id:
+        return None
+    s = await db.student_quiz_schedules.find_one(
+        {"student_id": student_id, "quiz_id": str(quiz_id)}
+    )
+    if not s:
+        return None
+    return {"access_opens": s.get("opens_at"), "access_closes": s.get("closes_at")}
+
+
+def overlay_student_window(quiz: dict, window: dict | None) -> dict:
+    """Return a copy of `quiz` with the solo student's chosen window applied."""
+    if not window:
+        return quiz
+    q = {**quiz}
+    q["access_opens"] = window.get("access_opens")
+    q["access_closes"] = window.get("access_closes")
+    q["student_scheduled"] = True
+    return q

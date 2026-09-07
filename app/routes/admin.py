@@ -143,6 +143,39 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
     return len(student_ids)
 
 
+@router.get("/organizations")
+async def list_organizations(search: str | None = Query(None)):
+    """
+    Every registered organization with roster and licence counts, for the
+    admin Organizations directory.
+    """
+    query: dict = {}
+    if search and search.strip():
+        import re as _re
+        rx = {"$regex": _re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [{"name": rx}, {"contact_email": rx}, {"code": rx}]
+
+    out = []
+    async for org in db.organizations.find(query).sort("_id", -1):
+        oid = str(org["_id"])
+        base = {"role": "student", "organization_id": oid, "status": {"$ne": "deleted"}}
+        student_count = await db.users.count_documents(base)
+        licensed_count = await db.users.count_documents({**base, "licensed": {"$ne": False}})
+        created = org.get("created_at")
+        out.append({
+            "id": oid,
+            "name": org.get("name"),
+            "contact_email": org.get("contact_email"),
+            "code": org.get("code"),
+            "is_verified": bool(org.get("is_verified")),
+            "created_at": created.isoformat() if isinstance(created, datetime) else created,
+            "seats_total": int(org.get("seats_total", 0) or 0),
+            "student_count": student_count,
+            "licensed_count": licensed_count,
+        })
+    return out
+
+
 @router.get("/recent-quizzes")
 async def recent_quizzes(limit: int = Query(5, ge=1, le=20)):
     """Most recently created quizzes with live submission / assignment counts."""

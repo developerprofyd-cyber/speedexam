@@ -588,21 +588,23 @@ async def _licence_summary(org_id: str) -> dict:
     """
     Seat accounting for an organization.
       seats_total     — licences ever purchased (paid)
-      seats_used      — current active students
-      seats_available — spare licences (carry over to next time)
-      over_allocated  — students beyond what's paid for (must buy more)
+      seats_used      — students the coordinator has assigned a licence to
+      seats_available — spare licences left to assign
+      unlicensed      — roster students still waiting for a licence
+      over_allocated  — assigned beyond what's paid for (should stay 0)
     """
     org = await db.organizations.find_one({"_id": ObjectId(org_id)})
     seats_total = int((org or {}).get("seats_total", 0) or 0)
-    seats_used = await db.users.count_documents({
-        "role": "student",
-        "organization_id": org_id,
-        "status": {"$ne": "deleted"},
-    })
+    base = {"role": "student", "organization_id": org_id, "status": {"$ne": "deleted"}}
+    # A student holds a licence unless `licensed` is explicitly False —
+    # students predating assignable licences are grandfathered in.
+    seats_used = await db.users.count_documents({**base, "licensed": {"$ne": False}})
+    unlicensed = await db.users.count_documents({**base, "licensed": False})
     return {
         "seats_total": seats_total,
         "seats_used": seats_used,
         "seats_available": max(0, seats_total - seats_used),
+        "unlicensed": unlicensed,
         "over_allocated": max(0, seats_used - seats_total),
         "subscription_status": (org or {}).get("subscription_status", "inactive"),
         "has_paid": seats_total > 0,
