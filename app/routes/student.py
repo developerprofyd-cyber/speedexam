@@ -580,6 +580,49 @@ async def activate_student(student_id: str, admin: dict = Depends(get_current_ad
     }
 
 
+@router.put("/{student_id}/payment")
+async def set_student_payment(
+    student_id: str,
+    paid: bool = Query(..., description="true = grant paid access, false = revoke"),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Admin manually marks a SOLO student's Quest X access as paid (e.g. they
+    paid offline / by transfer instead of Stripe), or revokes that access.
+    Organization students are covered by their school's licences, not this.
+    """
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    if student.get("organization_id"):
+        raise HTTPException(
+            status_code=400,
+            detail="This student belongs to an organization — manage their access from the school's licences.",
+        )
+
+    now = datetime.utcnow()
+    if paid:
+        await db.users.update_one(
+            {"student_id": student_id},
+            {"$set": {
+                "subscription_status": "active",
+                "subscription_activated_at": now,
+                "subscription_source": "manual_admin",
+                "subscription_activated_by": admin.get("email") or admin.get("id"),
+            }},
+        )
+        return {"message": "Access activated manually.", "paid": True}
+
+    await db.users.update_one(
+        {"student_id": student_id},
+        {
+            "$set": {"subscription_status": "inactive"},
+            "$unset": {"subscription_source": "", "subscription_activated_at": ""},
+        },
+    )
+    return {"message": "Access revoked.", "paid": False}
+
+
 @router.get("/dashboard/{student_id}")
 async def student_dashboard(student_id: str):
 
@@ -918,13 +961,19 @@ async def dashboard(student_id: str):
     matching_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
 
     if org_gated_quiz_ids:
-        # An organization-target assignment reaches this student only if the
-        # quiz's own level matches theirs — an org has students at several
-        # levels, and assigning the org doesn't broadcast to every level.
+        # An organization-target assignment reaches this student only once the
+        # organization has scheduled a start window for the quiz (the admin
+        # assigns → the org is notified → the org schedules → students see it),
+        # and only if the quiz's own level matches theirs.
+        from app.services.quiz_schedule import org_scheduled_quiz_ids
+        released = await org_scheduled_quiz_ids(org_id)
         org_gated_oids = [ObjectId(qid) for qid in org_gated_quiz_ids if ObjectId.is_valid(qid)]
         async for q in db.quizzes.find({"_id": {"$in": org_gated_oids}}, {"level": 1}):
+            qid = str(q["_id"])
+            if qid not in released:
+                continue
             if not q.get("level") or q.get("level") == level:
-                matching_quiz_ids.add(str(q["_id"]))
+                matching_quiz_ids.add(qid)
 
     matching_quiz_ids = list(matching_quiz_ids)
 
@@ -1027,13 +1076,19 @@ async def available_quizzes(student_id: str):
     matching_quiz_ids = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
 
     if org_gated_quiz_ids:
-        # An organization-target assignment reaches this student only if the
-        # quiz's own level matches theirs — an org has students at several
-        # levels, and assigning the org doesn't broadcast to every level.
+        # An organization-target assignment reaches this student only once the
+        # organization has scheduled a start window for the quiz (the admin
+        # assigns → the org is notified → the org schedules → students see it),
+        # and only if the quiz's own level matches theirs.
+        from app.services.quiz_schedule import org_scheduled_quiz_ids
+        released = await org_scheduled_quiz_ids(org_id)
         org_gated_oids = [ObjectId(qid) for qid in org_gated_quiz_ids if ObjectId.is_valid(qid)]
         async for q in db.quizzes.find({"_id": {"$in": org_gated_oids}}, {"level": 1}):
+            qid = str(q["_id"])
+            if qid not in released:
+                continue
             if not q.get("level") or q.get("level") == level:
-                matching_quiz_ids.add(str(q["_id"]))
+                matching_quiz_ids.add(qid)
 
     matching_quiz_ids = list(matching_quiz_ids)
 
@@ -1115,10 +1170,15 @@ async def _assigned_quiz_ids_for_student(student: dict) -> set:
     org_gated = {a["quiz_id"] for a in assignments if a.get("target_type") == "organization"}
     matching = {a["quiz_id"] for a in assignments if a.get("target_type") != "organization"}
     if org_gated:
+        from app.services.quiz_schedule import org_scheduled_quiz_ids
+        released = await org_scheduled_quiz_ids(org_id)
         oids = [ObjectId(q) for q in org_gated if ObjectId.is_valid(q)]
         async for q in db.quizzes.find({"_id": {"$in": oids}}, {"level": 1}):
+            qid = str(q["_id"])
+            if qid not in released:
+                continue
             if not q.get("level") or q.get("level") == level:
-                matching.add(str(q["_id"]))
+                matching.add(qid)
     return matching
 
 

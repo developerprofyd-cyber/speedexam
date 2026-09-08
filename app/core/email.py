@@ -167,6 +167,39 @@ def send_quiz_schedule_email(
     )
 
 
+def send_org_quiz_assigned_email(
+    to_email: str,
+    organization_name: str,
+    quiz_title: str,
+    schedule_url: str | None = None,
+):
+    """Sent to an organization when an admin assigns a quiz to its students.
+
+    The org must schedule a start window before its students can see the quiz.
+    """
+    link = (
+        f'<p style="margin:24px 0;"><a href="{schedule_url}" '
+        'style="background:#7B2FBE;color:#fff;padding:12px 20px;border-radius:8px;'
+        'text-decoration:none;font-weight:bold;">Schedule this quiz</a></p>'
+        if schedule_url
+        else "<p>Sign in to QuestX and open <strong>Schedule Quizzes</strong>.</p>"
+    )
+    inner = f"""
+        <p>Hi <strong>{organization_name or 'there'}</strong>,</p>
+        <p>The administrator has assigned the quiz
+           <strong>{quiz_title}</strong> to your students.</p>
+        <p>Your students <strong>won't see this quiz yet</strong>. Pick the date
+           and time window during which they may take it — the quiz is released
+           to them as soon as you save the schedule.</p>
+        {link}
+    """
+    return send_email(
+        to_email,
+        f"Action needed: schedule \"{quiz_title}\" for your students",
+        _shell("A quiz needs scheduling", inner),
+    )
+
+
 def send_payment_reminder_email(
     to_email: str,
     student_name: str,

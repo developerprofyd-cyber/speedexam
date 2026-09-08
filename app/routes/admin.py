@@ -176,6 +176,55 @@ async def list_organizations(search: str | None = Query(None)):
     return out
 
 
+@router.get("/organizations/{org_id}/schedules")
+async def organization_schedules(org_id: str):
+    """Quiz windows this organization has set for its own students — shown to
+    the admin on the organization detail page."""
+    out = []
+    async for s in db.org_quiz_schedules.find({"organization_id": org_id}):
+        qid = s.get("quiz_id") or ""
+        quiz = (
+            await db.quizzes.find_one({"_id": ObjectId(qid)}, {"title": 1})
+            if ObjectId.is_valid(qid)
+            else None
+        )
+        updated = s.get("updated_at")
+        out.append({
+            "quiz_id": qid,
+            "quiz_title": quiz.get("title") if quiz else None,
+            "opens_at": s.get("opens_at"),
+            "closes_at": s.get("closes_at"),
+            "updated_at": updated.isoformat() if isinstance(updated, datetime) else updated,
+        })
+    out.sort(key=lambda x: str(x.get("opens_at") or ""))
+    return out
+
+
+@router.get("/students/{student_id}/schedules")
+async def admin_student_schedules(student_id: str):
+    """Start times a solo student has booked for their assigned quizzes."""
+    schedules = []
+    async for s in db.student_quiz_schedules.find({"student_id": student_id}):
+        qid = s.get("quiz_id") or ""
+        quiz = (
+            await db.quizzes.find_one({"_id": ObjectId(qid)}, {"title": 1})
+            if ObjectId.is_valid(qid)
+            else None
+        )
+        opens = s.get("opens_at")
+        closes = s.get("closes_at")
+        submitted = bool(await db.submissions.find_one({"student_id": student_id, "quiz_id": qid}))
+        schedules.append({
+            "quiz_id": qid,
+            "quiz_title": quiz.get("title") if quiz else None,
+            "opens_at": opens.isoformat() if isinstance(opens, datetime) else opens,
+            "closes_at": closes.isoformat() if isinstance(closes, datetime) else closes,
+            "submitted": submitted,
+        })
+    schedules.sort(key=lambda x: str(x.get("opens_at") or ""))
+    return schedules
+
+
 @router.get("/recent-quizzes")
 async def recent_quizzes(limit: int = Query(5, ge=1, le=20)):
     """Most recently created quizzes with live submission / assignment counts."""

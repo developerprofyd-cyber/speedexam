@@ -173,6 +173,21 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
         }
     )
 
+    # Quizzes the admin assigned to this whole organization that still need a
+    # start window before the org's students can see them.
+    from app.services.quiz_schedule import org_scheduled_quiz_ids
+    org_assigned_quiz_ids = await db.quiz_assignments.distinct(
+        "quiz_id", {"target_type": "organization", "target_ids": org_id}
+    )
+    released = await org_scheduled_quiz_ids(org_id)
+    pending_schedules = []
+    for qid in org_assigned_quiz_ids:
+        if qid in released or not ObjectId.is_valid(qid):
+            continue
+        q = await db.quizzes.find_one({"_id": ObjectId(qid)}, {"title": 1})
+        if q:
+            pending_schedules.append({"quiz_id": qid, "quiz_title": q.get("title")})
+
     return {
         "organization_id": org_id,
         "organization_name": org.get("organization_name"),
@@ -183,6 +198,7 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
         "pending_results": [
             {"quiz_title": t, "release_at": r} for (t, r) in pending_results
         ],
+        "pending_schedules": pending_schedules,
     }
 
 
@@ -475,6 +491,12 @@ async def org_list_quiz_schedules(org: dict = Depends(get_current_org)):
     or_conds = await _org_student_or_conds(org_id)
     quiz_ids = await db.quiz_assignments.distinct("quiz_id", {"$or": or_conds})
 
+    # Quizzes assigned specifically to this whole org — those are gated: the
+    # org's students don't see them until a schedule is saved here.
+    org_targeted = set(await db.quiz_assignments.distinct(
+        "quiz_id", {"target_type": "organization", "target_ids": org_id}
+    ))
+
     schedules = {
         s["quiz_id"]: s
         async for s in db.org_quiz_schedules.find({"organization_id": org_id})
@@ -499,8 +521,10 @@ async def org_list_quiz_schedules(org: dict = Depends(get_current_org)):
             "scheduled_opens_at": sch.get("opens_at") if sch else None,
             "scheduled_closes_at": sch.get("closes_at") if sch else None,
             "is_scheduled": bool(sch),
+            # True → students can't see this quiz until the org schedules it.
+            "needs_release": qid in org_targeted and not sch,
         })
-    out.sort(key=lambda q: (not q["is_scheduled"], q["quiz_title"] or ""))
+    out.sort(key=lambda q: (not q.get("needs_release"), not q["is_scheduled"], q["quiz_title"] or ""))
     return out
 
 

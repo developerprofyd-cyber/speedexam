@@ -219,6 +219,20 @@ async def start_attempt(payload: StartAttempt):
                         ),
                     },
                 )
+            # An admin-assigned quiz is released to the school's students only
+            # after the organization schedules a start window for it.
+            from app.services.quiz_schedule import org_assignment_access
+            if await org_assignment_access(quiz, student) == "org_unscheduled":
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "org_not_scheduled",
+                        "message": (
+                            "Your school hasn't scheduled this quiz yet. "
+                            "Check back once your coordinator sets a time."
+                        ),
+                    },
+                )
         else:
             # Solo students must hold their own paid annual access.
             if student.get("subscription_status") != "active":

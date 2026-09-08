@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import mimetypes
 import os
@@ -26,7 +27,9 @@ from app.services.quiz_schedule import (
     overlay_window,
     student_window,
     overlay_student_window,
+    org_assignment_access,
 )
+from app.core.config import settings
 
 router = APIRouter(
     prefix="/quizzes",
@@ -252,6 +255,20 @@ async def get_quiz(
                             ),
                         },
                     )
+                # An admin-assigned quiz is released to the school's students
+                # only after the organization schedules a start window for it.
+                access = await org_assignment_access(quiz, student)
+                if access == "org_unscheduled":
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "code": "org_not_scheduled",
+                            "message": (
+                                "Your school hasn't scheduled this quiz yet. "
+                                "You'll be able to take it once your coordinator picks a time."
+                            ),
+                        },
+                    )
                 window = await org_window(quiz["_id"], student_org_id)
                 quiz = overlay_window(quiz, window)
             else:
@@ -374,10 +391,38 @@ async def assign_quiz(
     assignment_data["assigned_at"] = datetime.utcnow().isoformat()
     
     result = await db.quiz_assignments.insert_one(assignment_data)
-    
+
+    # New flow for organization targets: the org is notified first and must
+    # schedule a start window for its students before those students see the
+    # quiz on their dashboard.
+    notified_orgs = 0
+    if assignment.target_type == "organization":
+        from app.core.email import send_org_quiz_assigned_email
+        schedule_url = f"{settings.FRONTEND_URL}/organization/schedule"
+        for oid in assignment.target_ids or []:
+            org = (
+                await db.organizations.find_one({"_id": ObjectId(oid)})
+                if ObjectId.is_valid(oid)
+                else await db.organizations.find_one({"code": oid})
+            )
+            if not org or not org.get("contact_email"):
+                continue
+            try:
+                await asyncio.to_thread(
+                    send_org_quiz_assigned_email,
+                    org["contact_email"],
+                    org.get("name") or "there",
+                    quiz.get("title") or "a quiz",
+                    schedule_url,
+                )
+                notified_orgs += 1
+            except Exception as exc:  # pragma: no cover
+                print(f"[EMAIL ERROR] org quiz assigned {oid}: {exc}")
+
     return {
         "message": "Quiz assigned successfully",
-        "assignment_id": str(result.inserted_id)
+        "assignment_id": str(result.inserted_id),
+        "organizations_notified": notified_orgs,
     }
 @router.put("/{quiz_id}")
 async def update_quiz(
