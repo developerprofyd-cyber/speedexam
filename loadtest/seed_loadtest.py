@@ -124,6 +124,10 @@ async def seed(num_students: int, num_questions: int, password: str,
             "state": None,
             "status": "active",
             "is_verified": True,
+            # Solo students need active paid access to open a quiz — grant it so
+            # the load test exercises the quiz flow, not the paywall.
+            "subscription_status": "active",
+            "subscription_source": "loadtest",
             "created_at": now,
         })
 

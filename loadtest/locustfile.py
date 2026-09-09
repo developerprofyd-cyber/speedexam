@@ -4,26 +4,29 @@ Locust load test — simulates students taking the load-test quiz end to end:
     login → GET quiz → start attempt → N autosaves → submit → view leaderboard
     → then stay in a light read loop (leaderboard / dashboard) to hold concurrency.
 
-Prereq:  python -m loadtest.seed_loadtest --num 5000   (writes config.json)
+Prereq:  python -m loadtest.seed_loadtest --num 6000   (writes config.json)
 
 Run (single machine, all cores):
 
     locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
-           --users 5000 --spawn-rate 200 --run-time 15m --processes -1
-
-Headless + CSV report:
-
-    locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
-           --users 5000 --spawn-rate 200 --run-time 15m --processes -1 \
+           --users 400 --spawn-rate 40 --run-time 8m --processes -1 \
            --headless --csv loadtest/report --html loadtest/report.html
+
+Interactive UI: drop --headless/--csv/--html and open http://localhost:8089
 
 Tunables (env vars):
     LT_AUTOSAVES   autosave calls per attempt      (default 6)
     LT_THINK_MIN   min seconds between steps        (default 1)
     LT_THINK_MAX   max seconds between steps        (default 4)
+    LT_SHAPE       "staged" → use the built-in ramp/hold/spike/drain profile
+                   (ignores --users/--spawn-rate; see StagedShape below)
+    LT_READ_ONLY   "1" → skip start/autosave/submit, only login + read loop
+                   (a much gentler probe that writes almost nothing to prod)
 
 For a true "everyone submits at once" spike use a high --spawn-rate and
-LT_THINK_MIN=0 LT_THINK_MAX=1.
+LT_THINK_MIN=0 LT_THINK_MAX=1, or LT_SHAPE=staged.
+
+A concise p50/p95/p99 + RPS + failure summary is printed when the run ends.
 """
 
 import json
@@ -31,12 +34,12 @@ import os
 import random
 from pathlib import Path
 
-from locust import HttpUser, TaskSet, between, events, task
+from locust import HttpUser, TaskSet, LoadTestShape, between, events, task
 
 _CONFIG_PATH = Path(__file__).parent / "config.json"
 if not _CONFIG_PATH.exists():
     raise RuntimeError(
-        "config.json not found — run: python -m loadtest.seed_loadtest --num 5000"
+        "config.json not found — run: python -m loadtest.seed_loadtest --num 6000"
     )
 
 CFG = json.loads(_CONFIG_PATH.read_text())
@@ -49,12 +52,53 @@ QUESTIONS: list[dict] = CFG["questions"]
 AUTOSAVES = int(os.environ.get("LT_AUTOSAVES", "6"))
 THINK_MIN = float(os.environ.get("LT_THINK_MIN", "1"))
 THINK_MAX = float(os.environ.get("LT_THINK_MAX", "4"))
+READ_ONLY = os.environ.get("LT_READ_ONLY", "") in ("1", "true", "yes")
 
 
 @events.test_start.add_listener
 def _on_start(environment, **_kw):
-    print(f"[loadtest] quiz={QUIZ_ID} students={NUM_STUDENTS} "
-          f"autosaves={AUTOSAVES} think={THINK_MIN}-{THINK_MAX}s")
+    print(f"[loadtest] host={environment.host} quiz={QUIZ_ID} students={NUM_STUDENTS} "
+          f"autosaves={AUTOSAVES} think={THINK_MIN}-{THINK_MAX}s "
+          f"read_only={READ_ONLY} shape={os.environ.get('LT_SHAPE', 'none')}")
+
+
+@events.test_stop.add_listener
+def _on_stop(environment, **_kw):
+    """Print a compact per-endpoint summary — the numbers you actually report."""
+    stats = environment.stats
+    rows = []
+    for name, e in sorted(stats.entries.items()):
+        if e.num_requests == 0 and e.num_failures == 0:
+            continue
+        rows.append((
+            name[0] if isinstance(name, tuple) else name,
+            e.num_requests, e.num_failures,
+            e.get_response_time_percentile(0.50),
+            e.get_response_time_percentile(0.95),
+            e.get_response_time_percentile(0.99),
+            e.max_response_time,
+            e.total_rps,
+        ))
+    t = stats.total
+    print("\n" + "=" * 96)
+    print("LOAD TEST SUMMARY")
+    print("=" * 96)
+    print(f"{'endpoint':<22}{'reqs':>9}{'fails':>8}{'p50ms':>9}{'p95ms':>9}{'p99ms':>9}{'maxms':>9}{'rps':>9}")
+    print("-" * 96)
+    for name, n, f, p50, p95, p99, mx, rps in rows:
+        print(f"{name[:22]:<22}{n:>9}{f:>8}{p50:>9.0f}{p95:>9.0f}{p99:>9.0f}{mx:>9.0f}{rps:>9.1f}")
+    print("-" * 96)
+    fail_pct = (t.num_failures / t.num_requests * 100) if t.num_requests else 0
+    print(f"{'TOTAL':<22}{t.num_requests:>9}{t.num_failures:>8}"
+          f"{t.get_response_time_percentile(0.50):>9.0f}"
+          f"{t.get_response_time_percentile(0.95):>9.0f}"
+          f"{t.get_response_time_percentile(0.99):>9.0f}"
+          f"{t.max_response_time:>9.0f}{t.total_rps:>9.1f}")
+    print(f"\nfailure rate: {fail_pct:.2f}%   avg rps: {t.total_rps:.1f}   "
+          f"total requests: {t.num_requests}")
+    if environment.runner is not None:
+        print(f"peak users:   {getattr(environment.runner, 'user_count', 'n/a')}")
+    print("=" * 96 + "\n")
 
 
 class QuizJourney(TaskSet):
@@ -89,7 +133,10 @@ class QuizJourney(TaskSet):
                 body = r.json()
                 self.token = body["access_token"]
                 self.student_id = body["student"]["student_id"]
-                self.phase = "get_quiz"
+                self.phase = "idle" if READ_ONLY else "get_quiz"
+            elif r.status_code == 429:
+                r.failure("429 rate limited")
+                self.interrupt()
             else:
                 r.failure(f"HTTP {r.status_code}")
                 self.interrupt()
@@ -170,3 +217,34 @@ class QuizJourney(TaskSet):
 class Student(HttpUser):
     tasks = [QuizJourney]
     wait_time = between(THINK_MIN, THINK_MAX)
+
+
+# ── Optional staged profile: ramp → hold → submit spike → drain ─────────────
+# Enable with LT_SHAPE=staged. Override the knobs with LT_STAGE_* env vars.
+_S = os.environ
+_PEAK = int(_S.get("LT_STAGE_PEAK", "400"))
+_RAMP = int(_S.get("LT_STAGE_RAMP", "90"))     # seconds to reach peak
+_HOLD = int(_S.get("LT_STAGE_HOLD", "240"))    # seconds at peak
+_SPIKE = int(_S.get("LT_STAGE_SPIKE", "60"))   # seconds of extra push
+_DRAIN = int(_S.get("LT_STAGE_DRAIN", "30"))
+
+
+class StagedShape(LoadTestShape):
+    """Deterministic ramp/hold/spike/drain so runs are comparable over time."""
+
+    use_common_options = False
+
+    def tick(self):
+        if _S.get("LT_SHAPE") != "staged":
+            return None
+        t = self.get_run_time()
+        if t < _RAMP:
+            users = int(_PEAK * t / _RAMP)
+            return (max(users, 1), max(int(_PEAK / _RAMP) + 1, 10))
+        if t < _RAMP + _HOLD:
+            return (_PEAK, 20)
+        if t < _RAMP + _HOLD + _SPIKE:
+            return (int(_PEAK * 1.5), 200)   # everyone-submits-now push
+        if t < _RAMP + _HOLD + _SPIKE + _DRAIN:
+            return (int(_PEAK * 0.3), 50)
+        return None

@@ -551,6 +551,20 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
     if payload.closes_at and payload.closes_at <= payload.opens_at:
         raise HTTPException(status_code=400, detail="Close time must be after open time")
 
+    # The org's window must stay inside the admin's window for the quiz.
+    q_open = quiz.get("access_opens")
+    q_close = quiz.get("access_closes")
+    if q_open and payload.opens_at < str(q_open):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Your start time can't be before the quiz opens ({q_open}).",
+        )
+    if q_close and (payload.closes_at or payload.opens_at) > str(q_close):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Your window can't end after the quiz closes ({q_close}).",
+        )
+
     doc = {
         "organization_id": org_id,
         "quiz_id": payload.quiz_id,

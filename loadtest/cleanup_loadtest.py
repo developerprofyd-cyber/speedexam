@@ -30,7 +30,10 @@ async def cleanup(confirm: bool) -> None:
         "quiz_assignments": {"quiz_id": {"$in": quiz_ids}} if quiz_ids else None,
         "quiz_attempts": {"student_id": sid_re},
         "submissions": {"student_id": sid_re},
-        "rankings": {"student_id": sid_re},
+        "rankings": ({"$or": [{"student_id": sid_re}, {"quiz_id": {"$in": quiz_ids}}]}
+                     if quiz_ids else {"student_id": sid_re}),
+        "student_quiz_schedules": {"student_id": sid_re},
+        "notifications": {"student_id": sid_re},
     }
 
     for coll, filt in targets.items():
