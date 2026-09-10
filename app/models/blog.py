@@ -1,3 +1,4 @@
+import json
 import re
 from datetime import datetime
 from enum import Enum
@@ -26,15 +27,29 @@ class SeoMeta(BaseModel):
     og_image: Optional[str] = Field(None, max_length=500)
     og_image_alt: Optional[str] = Field(None, max_length=200)
     focus_keyword: Optional[str] = Field(None, max_length=100)
+    # Raw JSON-LD, written by the admin. Rendered as-is (replacing the
+    # auto-generated Article schema) on the public post page.
+    schema_markup: Optional[str] = Field(None, max_length=10000)
     noindex: bool = False
 
-    @field_validator("meta_title", "meta_description", "og_image_alt", "focus_keyword")
+    @field_validator("meta_title", "meta_description", "og_image_alt", "focus_keyword", "schema_markup")
     @classmethod
     def _strip(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
         v = v.strip()
         return v or None
+
+    @field_validator("schema_markup")
+    @classmethod
+    def _validate_schema_markup(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        try:
+            json.loads(v)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Structured data must be valid JSON: {exc.msg}") from exc
+        return v
 
 
 class BlogBase(BaseModel):

@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 43200  # 30 days
 
     # ── Security ───────────────────────────────────────────────────────────────
     # Comma-separated list of allowed origins, e.g.

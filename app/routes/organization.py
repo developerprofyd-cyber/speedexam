@@ -13,7 +13,7 @@ from app.core.security import get_current_org, hash_password
 from app.database.mongodb import db
 from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizSchedule, LicenceChange
 from app.services.scoring import is_correct_answer
-from app.services.student_accounts import create_pending_student
+from app.services.student_accounts import create_pending_student, official_name
 from app.services.results_visibility import results_visible
 
 # PDF / Excel imports (already used in student.py)
@@ -159,7 +159,7 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
         if student:
             top_students.append({
                 "student_id": sid,
-                "name": student.get("name"),
+                "name": official_name(student),
                 "email": student.get("email"),
                 "year_group": student.get("year_group"),
                 "total_score": score_map[sid]
@@ -188,9 +188,12 @@ async def org_dashboard(org: dict = Depends(get_current_org)):
         if q:
             pending_schedules.append({"quiz_id": qid, "quiz_title": q.get("title")})
 
+    org_doc = await db.organizations.find_one({"_id": ObjectId(org_id)}, {"code": 1, "name": 1}) if ObjectId.is_valid(org_id) else None
+
     return {
         "organization_id": org_id,
-        "organization_name": org.get("organization_name"),
+        "organization_code": (org_doc or {}).get("code"),
+        "organization_name": org.get("organization_name") or (org_doc or {}).get("name"),
         "total_students": total_students,
         "total_attempts": total_attempts,
         "average_score": avg_score,
@@ -225,6 +228,8 @@ async def org_students(
         # Remove sensitive field
         student.pop("password", None)
         student.pop("otp", None)
+        # Show the name captured at registration, not a portal display-name edit.
+        student["name"] = official_name(student)
         # Normalise the licence flag so the client always gets a boolean
         # (grandfathered students have no field and count as licensed).
         student["licensed"] = student.get("licensed", True) is not False
@@ -694,7 +699,7 @@ async def org_results(
         results.append({
             "submission_id": sub["_id"],
             "student_id": sub["student_id"],
-            "student_name": student.get("name"),
+            "student_name": official_name(student),
             "year_group": student.get("year_group"),
             "quiz_id": sub["quiz_id"],
             "quiz_title": vis.get("title"),
@@ -800,7 +805,7 @@ async def org_rankings(
         ranked.append({
             "position": position,
             "student_id": sub["student_id"],
-            "student_name": student.get("name"),
+            "student_name": official_name(student),
             "year_group": student.get("year_group"),
             "quiz_title": quiz.get("title") if quiz else None,
             "score": sub.get("score", 0),
@@ -864,7 +869,7 @@ async def org_top_performers(
         student = student_map.get(row["_id"], {})
         performers.append({
             "student_id": row["_id"],
-            "name": student.get("name"),
+            "name": official_name(student),
             "email": student.get("email"),
             "year_group": student.get("year_group"),
             "total_score": row["total_score"],
@@ -961,7 +966,7 @@ async def org_export_report(
         student = student_map.get(sub["student_id"], {})
         rows.append({
             "student_id": sub["student_id"],
-            "student_name": student.get("name"),
+            "student_name": official_name(student),
             "year_group": student.get("year_group"),
             "quiz_title": vis_map.get(sub.get("quiz_id"), {}).get("title"),
             "score": sub.get("score", 0),

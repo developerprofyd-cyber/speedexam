@@ -246,6 +246,9 @@ async def register_student(user: UserCreate):
         "first_name": user.first_name,
         "last_name": user.last_name,
         "name": f"{user.first_name} {user.last_name}".strip(),
+        # Name at registration — staff views and certificates use this even if
+        # the student later edits their display name in the portal.
+        "legal_name": f"{user.first_name} {user.last_name}".strip(),
         "email": user.email,
         "password": hash_password(user.password),
 
@@ -328,6 +331,9 @@ async def register_organization_students_csv(
     country: Optional[str] = Form(None),
     state: Optional[str] = Form(None),
     city: Optional[str] = Form(None),
+    # Level chosen from a dropdown, applied to every row that has no year_group
+    # of its own — so the CSV doesn't need a year_group column.
+    year_group: Optional[str] = Form(None),
     file: UploadFile = File(...),
 ):
     if not file.filename.endswith(".csv"):
@@ -342,7 +348,11 @@ async def register_organization_students_csv(
 
     reader = csv.DictReader(io.StringIO(decoded))
 
-    required_cols = {"first_name", "last_name", "email", "password", "year_group"}
+    batch_year_group = (year_group or "").strip() or None
+    # year_group only has to be a column if there's no batch level to fall back on.
+    required_cols = {"first_name", "last_name", "email", "password"}
+    if not batch_year_group:
+        required_cols.add("year_group")
     if not required_cols.issubset(set(reader.fieldnames or [])):
         missing = required_cols - set(reader.fieldnames or [])
         raise HTTPException(
@@ -373,7 +383,7 @@ async def register_organization_students_csv(
                 last_name=row["last_name"].strip(),
                 email=row["email"].strip(),
                 password=row["password"].strip(),
-                year_group=row["year_group"].strip(),
+                year_group=(row.get("year_group", "").strip() or batch_year_group or ""),
                 phone=row["phone"].strip() if has_phone and row.get("phone", "").strip() else None,
                 country=row["country"].strip() if has_country and row.get("country", "").strip() else None,
                 state=row["state"].strip() if has_state and row.get("state", "").strip() else None,
@@ -445,6 +455,7 @@ async def register_organization_students_csv(
             "first_name": student.first_name,
             "last_name": student.last_name,
             "name": student.full_name,
+            "legal_name": student.full_name,
             "email": student.email,
             "password": hash_password(student.password),
             "role": "student",

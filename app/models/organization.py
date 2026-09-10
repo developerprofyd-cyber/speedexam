@@ -39,6 +39,12 @@ class OrgStudentCreate(BaseModel):
         return f"{self.first_name} {self.last_name}".strip()
 
 
+class AdminSoloStudentCreate(OrgStudentCreate):
+    """Admin adds a solo student manually — same fields as an organization
+    student, plus the registration session (an intake like 'October 2026')."""
+    session: Optional[str] = None
+
+
 class OrgStudentUpdate(BaseModel):
     """Edit a student from the organization portal. All fields optional."""
     first_name: Optional[str] = None

@@ -9,6 +9,7 @@ from io import BytesIO, StringIO
 import csv
 import re
 from app.models.user import UserCreate, StudentProfileUpdate, StudentQuizScheduleCreate
+from app.models.organization import OrgStudentCreate, AdminSoloStudentCreate
 from app.core.security import get_current_admin, hash_password, viewer_is_admin
 from app.core.schooling import (
     normalize_country,
@@ -320,7 +321,7 @@ def _create_certificate_pdf(student, quiz, submission):
         ),
         Spacer(1, 12),
         Paragraph(
-            f"<b>{student.get('name', 'Student')}</b>", style_title
+            f"<b>{student.get('legal_name') or student.get('name') or 'Student'}</b>", style_title
         ),
         Spacer(1, 18),
         Paragraph(
@@ -385,7 +386,7 @@ async def get_students(
         query["organization_id"] = organization_id
     if search and search.strip():
         rx = {"$regex": re.escape(search.strip()), "$options": "i"}
-        query["$or"] = [{"name": rx}, {"email": rx}, {"student_id": rx}]
+        query["$or"] = [{"name": rx}, {"legal_name": rx}, {"email": rx}, {"student_id": rx}]
 
     total = await db.users.count_documents(query)
     active_count = await db.users.count_documents({**query, "status": "active"})
@@ -414,7 +415,12 @@ async def get_students(
         async for result in db.submissions.aggregate(pipeline):
             scores_by_student[result["_id"]] = result
 
+    from app.services.student_accounts import official_name
+
     for student in students:
+        # Staff always see the name captured at registration, not a display
+        # name the student may have edited in their portal.
+        student["name"] = official_name(student)
         stats = scores_by_student.get(student["student_id"])
 
         if stats:
@@ -457,7 +463,9 @@ async def get_student(student_id: str):
     if not student:
         return {"message": "Student not found"}
 
+    from app.services.student_accounts import official_name
     student["_id"] = str(student["_id"])
+    student["name"] = official_name(student)
 
     submissions = []
     total_score = 0
@@ -1223,6 +1231,10 @@ async def update_student_profile(student_id: str, payload: StudentProfileUpdate)
         parts = payload.name.split(" ", 1)
         updates["first_name"] = parts[0]
         updates["last_name"] = parts[1].strip() if len(parts) > 1 else ""
+        # A student's display-name edit never changes their official name.
+        # Capture the pre-edit name as the legal name if one wasn't stored.
+        if not student.get("legal_name"):
+            updates["legal_name"] = student.get("name")
     if payload.phone is not None:
         updates["phone"] = payload.phone.strip() or None
     if payload.state is not None:
@@ -1383,6 +1395,52 @@ async def clear_student_schedule(student_id: str, quiz_id: str):
 # ==================================================
 # ADD STUDENT
 # ==================================================
+
+@router.post("/manual-add", status_code=201)
+async def admin_add_solo_student(
+    payload: AdminSoloStudentCreate,
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Admin adds a solo student directly — same form as the organization portal
+    (plus the registration session), but no OTP: the account is active and
+    verified immediately. The student still needs paid access (admin can mark
+    them paid from the roster).
+    """
+    from app.services.student_accounts import create_pending_student
+
+    email = payload.email.strip().lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="A user with this email already exists")
+
+    doc = await create_pending_student(
+        first_name=payload.first_name.strip(),
+        last_name=payload.last_name.strip(),
+        email=email,
+        password=payload.password,
+        year_group=payload.year_group,
+        country=payload.country,
+        state=payload.state,
+        city=payload.city,
+        phone=payload.phone,
+        phone_number=payload.phone_number,
+        organization_id=None,
+        organization_name=None,
+        session=(payload.session or "").strip() or None,
+        send_email=False,
+        require_verification=False,   # no OTP
+        licensed=True,
+    )
+
+    return {
+        "message": "Student added. Mark them as paid from the roster to unlock quizzes.",
+        "student_id": doc["student_id"],
+        "email": doc["email"],
+        "name": doc["name"],
+        "year_group": doc["year_group"],
+        "session": doc.get("session"),
+    }
+
 
 @router.post("/add")
 async def add_student(user: UserCreate):

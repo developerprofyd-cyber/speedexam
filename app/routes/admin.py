@@ -188,10 +188,13 @@ async def organization_schedules(org_id: str):
             if ObjectId.is_valid(qid)
             else None
         )
+        # Skip schedules whose quiz has since been deleted — they're dead data.
+        if not quiz:
+            continue
         updated = s.get("updated_at")
         out.append({
             "quiz_id": qid,
-            "quiz_title": quiz.get("title") if quiz else None,
+            "quiz_title": quiz.get("title"),
             "opens_at": s.get("opens_at"),
             "closes_at": s.get("closes_at"),
             "updated_at": updated.isoformat() if isinstance(updated, datetime) else updated,
@@ -211,12 +214,14 @@ async def admin_student_schedules(student_id: str):
             if ObjectId.is_valid(qid)
             else None
         )
+        if not quiz:
+            continue
         opens = s.get("opens_at")
         closes = s.get("closes_at")
         submitted = bool(await db.submissions.find_one({"student_id": student_id, "quiz_id": qid}))
         schedules.append({
             "quiz_id": qid,
-            "quiz_title": quiz.get("title") if quiz else None,
+            "quiz_title": quiz.get("title"),
             "opens_at": opens.isoformat() if isinstance(opens, datetime) else opens,
             "closes_at": closes.isoformat() if isinstance(closes, datetime) else closes,
             "submitted": submitted,

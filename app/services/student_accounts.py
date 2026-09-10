@@ -49,6 +49,7 @@ async def create_pending_student(
     phone_number: str | None = None,
     organization_id: str | None = None,
     organization_name: str | None = None,
+    session: str | None = None,
     send_email: bool = True,
     require_verification: bool = True,
     licensed: bool = True,
@@ -67,11 +68,15 @@ async def create_pending_student(
     email = email.strip().lower()
     student_type = "organization" if organization_id else "solo"
 
+    full_name = f"{first_name} {last_name}".strip()
     doc = {
         "student_id": str(uuid4()),
         "first_name": first_name,
         "last_name": last_name,
-        "name": f"{first_name} {last_name}".strip(),
+        "name": full_name,
+        # The name captured at registration. Staff views and certificates use
+        # this; a student editing their name in the portal only changes `name`.
+        "legal_name": full_name,
         "email": email,
         "password": hash_password(password),
         "role": "student",
@@ -85,6 +90,7 @@ async def create_pending_student(
         "phone_number": phone_number,
         "organization_id": organization_id,
         "organization_name": organization_name,
+        "session": session,
         "licensed": licensed,
         "created_at": datetime.utcnow(),
     }
@@ -106,6 +112,13 @@ async def create_pending_student(
             print(f"[EMAIL ERROR] {email}: {exc}")
 
     return doc
+
+
+def official_name(user: dict) -> str:
+    """The student's name as fixed at registration — shown to admins and schools
+    and printed on certificates. Not affected by the student editing their
+    display name in the portal (that only changes `name`)."""
+    return user.get("legal_name") or user.get("name") or "Student"
 
 
 def student_public(user: dict) -> dict:

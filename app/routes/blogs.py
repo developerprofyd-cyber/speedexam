@@ -112,6 +112,7 @@ def _public_view(blog: dict) -> dict:
             "canonical_url": seo.get("canonical_url"),
             "og_image": seo.get("og_image"),
             "og_image_alt": seo.get("og_image_alt"),
+            "schema_markup": seo.get("schema_markup"),
             "noindex": bool(seo.get("noindex", False)),
         },
     }

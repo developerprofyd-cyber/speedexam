@@ -30,18 +30,25 @@ def verify_password(
     )
 
 
+# Session tokens live this long unless a caller passes its own expires_delta.
+# Deliberately long so people aren't kicked out mid-session; the app is a
+# low-risk kids' quiz portal, not a bank.
+SESSION_TOKEN_DAYS = 30
+
+
 def create_access_token(
     data: dict,
     expires_delta: timedelta | None = None
 ):
     to_encode = data.copy()
 
-    expire = datetime.utcnow() + (
-        expires_delta
-        or timedelta(
-            minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
-        )
-    )
+    if expires_delta is None:
+        configured = settings.ACCESS_TOKEN_EXPIRE_MINUTES or 0
+        # Never shorter than the session default, even if the env is misconfigured.
+        minutes = max(configured, SESSION_TOKEN_DAYS * 24 * 60)
+        expires_delta = timedelta(minutes=minutes)
+
+    expire = datetime.utcnow() + expires_delta
 
     to_encode.update({"exp": expire})
 
