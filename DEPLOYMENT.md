@@ -76,7 +76,15 @@ Everything has a safe default. Add to `.env` only what you want to change:
 # RATE_LIMIT=120/minute             # per-IP; this is the default
 # WEB_CONCURRENCY=3                 # only read by gunicorn (section 4)
 # REDIS_URL=redis://127.0.0.1:6379/0  # only after `apt install redis-server`
+# S3_OBJECT_ACL=                    # required for AWS buckets with ACLs disabled
 ```
+
+Configure the object storage variables used by image uploads (`S3_BUCKET_NAME`,
+credentials, and either `S3_PUBLIC_BASE_URL` or the provider region). The
+default `S3_OBJECT_ACL=public-read` is suitable for DigitalOcean Spaces. For an
+AWS S3 bucket with Object Ownership set to **Bucket owner enforced**, set
+`S3_OBJECT_ACL=` so uploads do not send the rejected ACL header. The bucket
+must then expose the image objects through its bucket policy or CloudFront.
 
 Omit `REDIS_URL` entirely and the cache / shared rate-limit / shared lock are
 simply off — the app runs per-worker with a Mongo lock instead.

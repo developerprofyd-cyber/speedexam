@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     S3_BUCKET_NAME: Optional[str] = None
     S3_ENDPOINT_URL: Optional[str] = None
     S3_PUBLIC_BASE_URL: Optional[str] = None
+    S3_OBJECT_ACL: Optional[str] = "public-read"
     DO_API_TOKEN: Optional[str] = None
     DO_REGION: Optional[str] = None
     DO_BUCKET_NAME: Optional[str] = None

@@ -44,12 +44,17 @@ def upload_file_to_storage(file_bytes: bytes, filename: str, content_type: str, 
     key = f"{folder}/{uuid4().hex}-{safe_name}"
     client = _get_s3_client()
 
+    put_args = {
+        "Bucket": bucket_name,
+        "Key": key,
+        "Body": file_bytes,
+        "ContentType": content_type,
+    }
+    if settings.S3_OBJECT_ACL:
+        put_args["ACL"] = settings.S3_OBJECT_ACL
+
     client.put_object(
-        Bucket=bucket_name,
-        Key=key,
-        Body=file_bytes,
-        ContentType=content_type,
-        ACL="public-read",
+        **put_args,
     )
 
     if settings.S3_PUBLIC_BASE_URL:
@@ -71,13 +76,16 @@ def upload_blog_image(file_bytes: bytes, object_key: str, content_type: str) -> 
         raise RuntimeError("Storage bucket name is not configured")
 
     client = _get_s3_client()
-    client.put_object(
-        Bucket=bucket_name,
-        Key=object_key,
-        Body=file_bytes,
-        ContentType=content_type,
-        ACL="public-read",
-    )
+    put_args = {
+        "Bucket": bucket_name,
+        "Key": object_key,
+        "Body": file_bytes,
+        "ContentType": content_type,
+    }
+    if settings.S3_OBJECT_ACL:
+        put_args["ACL"] = settings.S3_OBJECT_ACL
+
+    client.put_object(**put_args)
 
     if settings.S3_PUBLIC_BASE_URL:
         return f"{settings.S3_PUBLIC_BASE_URL.rstrip('/')}/{object_key}"
