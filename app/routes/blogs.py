@@ -73,6 +73,7 @@ def _base_fields(blog: dict) -> dict:
         "title": blog.get("title"),
         "slug": blog.get("slug"),
         "cover_image": blog.get("cover_image"),
+        "cover_image_alt": blog.get("cover_image_alt"),
         "author": blog.get("author"),
         "author_detail": blog.get("author_detail"),
         "country": blog.get("country"),

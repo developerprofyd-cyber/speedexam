@@ -15,7 +15,9 @@ pip install -r loadtest/requirements-loadtest.txt
 ## 1. Seed test data
 
 Creates a throwaway quiz + an "everyone" assignment + N student accounts
-(`loadtest+<i>@questx.test` / `LoadTest123!`) and writes `loadtest/config.json`.
+(`loadtest+<i>@example.com`) and writes `loadtest/config.json`. Provide the
+throwaway account password through `LOADTEST_PASSWORD` in the local `.env` or
+with the `--password` command-line option; it is never stored in source code.
 
 ```bash
 python -m loadtest.seed_loadtest --num 5000

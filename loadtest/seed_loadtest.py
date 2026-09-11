@@ -19,6 +19,7 @@ already exist. To wipe everything afterwards: python -m loadtest.cleanup_loadtes
 import argparse
 import asyncio
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -154,10 +155,16 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--num", type=int, default=5000, help="number of test students")
     p.add_argument("--questions", type=int, default=10)
-    p.add_argument("--password", default="LoadTest123!")
+    p.add_argument(
+        "--password",
+        default=os.getenv("LOADTEST_PASSWORD"),
+        help="test account password; defaults to LOADTEST_PASSWORD",
+    )
     p.add_argument("--year-group", default="Grade 5")
     p.add_argument("--country", default="USA")
     args = p.parse_args()
+    if not args.password:
+        p.error("provide --password or set LOADTEST_PASSWORD")
     asyncio.run(seed(args.num, args.questions, args.password,
                      args.year_group, args.country))
 

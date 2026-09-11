@@ -63,6 +63,7 @@ class BlogBase(BaseModel):
     # to site visitors.
     excerpt: Optional[str] = Field(None, max_length=500)
     cover_image: Optional[str] = None
+    cover_image_alt: Optional[str] = Field(None, max_length=200)
     author: Optional[str] = Field(None, max_length=100)
     author_detail: Optional[str] = Field(None, max_length=300)
     country: Optional[str] = Field(None, max_length=100)
@@ -107,6 +108,11 @@ class BlogBase(BaseModel):
             raise ValueError("Author detail must be a single line")
         return v.strip() if v is not None else v
 
+    @field_validator("cover_image_alt")
+    @classmethod
+    def normalize_cover_image_alt(cls, v: Optional[str]) -> Optional[str]:
+        return v.strip() if v is not None else v
+
 
 class BlogCreate(BlogBase):
     pass
@@ -119,6 +125,7 @@ class BlogUpdate(BaseModel):
     content_format: Optional[str] = Field(None, pattern="^(html)$")
     excerpt: Optional[str] = Field(None, max_length=500)
     cover_image: Optional[str] = None
+    cover_image_alt: Optional[str] = Field(None, max_length=200)
     author: Optional[str] = Field(None, max_length=100)
     author_detail: Optional[str] = Field(None, max_length=300)
     country: Optional[str] = Field(None, max_length=100)
