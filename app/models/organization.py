@@ -92,6 +92,11 @@ class OrganizationRegister(BaseModel):
     coordinator_name: str
     coordinator_email: EmailStr
     coordinator_phone: str
+    # Optional — some older/partner sign-up flows don't collect it. When
+    # present it's used to default the country on the org's own student
+    # roster (CSV bulk-import, manual add) so coordinators aren't asked for
+    # it twice.
+    country: Optional[str] = None
     city: str
     state: str
     address: str

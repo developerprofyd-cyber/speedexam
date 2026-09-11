@@ -422,6 +422,12 @@ async def register_organization_students_csv(
             detail="Organization is not verified. Please verify the organization email with OTP first."
         )
 
+    # Last-resort country fallback: the organization's own country from sign-up,
+    # so a coordinator who didn't pick a country column/dropdown for this
+    # upload doesn't have to — see normalize_school_level(), which only needs
+    # a country to validate the Grade/Year number range.
+    org_country = normalize_country(organization_doc.get("country")) if organization_doc.get("country") else None
+
     incoming_emails = [s.email for s in students]
 
     existing_cursor = db.users.find(
@@ -442,7 +448,7 @@ async def register_organization_students_csv(
 
         seen_emails.add(student.email)
         student_id = str(uuid4())
-        student_country = student.country or batch_country
+        student_country = student.country or batch_country or org_country
 
         try:
             year_group = normalize_school_level(student_country, student.year_group)
@@ -635,7 +641,8 @@ async def organization_register(org: OrganizationRegister):
 
     otp = f"{random.randint(1000, 9999)}"
     otp_expiry = datetime.utcnow() + timedelta(minutes=5)
-    
+    org_country = normalize_country(org.country) if org.country else None
+
     if existing:
         # Update existing unverified organization
         await db.organizations.update_one(
@@ -648,6 +655,7 @@ async def organization_register(org: OrganizationRegister):
                     "coordinator_name": org.coordinator_name,
                     "coordinator_email": org.coordinator_email,
                     "coordinator_phone": org.coordinator_phone,
+                    "country": org_country,
                     "city": org.city,
                     "state": org.state,
                     "address": org.address,
@@ -672,6 +680,7 @@ async def organization_register(org: OrganizationRegister):
             "coordinator_name": org.coordinator_name,
             "coordinator_email": org.coordinator_email,
             "coordinator_phone": org.coordinator_phone,
+            "country": org_country,
             "city": org.city,
             "state": org.state,
             "address": org.address,

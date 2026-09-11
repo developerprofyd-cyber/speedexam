@@ -62,12 +62,15 @@ def normalize_country(country: Optional[str]) -> Optional[str]:
 
 
 def normalize_school_level(country: Optional[str], school_level: str) -> str:
+    # Country is only used to validate the Grade/Year *number range* for that
+    # country's system, and to phrase the error message. It is NOT required —
+    # bulk CSV imports (e.g. an organization's roster) may not carry a country
+    # at all, in which case we still accept "Grade N (Level)" / "Year N (Level)"
+    # and fall back to a generous 1-13 range (the widest across every
+    # supported country) so an obvious typo like "Grade 99" is still caught.
     normalized_country = normalize_country(country)
-    if not normalized_country:
-        allowed = ", ".join(SCHOOLING_CONFIGS)
-        raise ValueError(f"Country must be one of: {allowed}")
+    config = SCHOOLING_CONFIGS.get(normalized_country) if normalized_country else None
 
-    config = SCHOOLING_CONFIGS[normalized_country]
     # CSV files commonly contain ranges (for example, "Year 3–4") and may
     # arrive with mojibake instead of an en dash. Preserve the term entered by
     # the user so "Year 3" remains "Year 3" instead of becoming "Grade 3".
@@ -80,30 +83,32 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
     )
 
     if not match:
+        if config:
+            raise ValueError(
+                f"{config.country} school level must use {config.term} "
+                f"{config.min_level}-{config.max_level}"
+            )
         raise ValueError(
-            f"{normalized_country} school level must use {config.term} "
-            f"{config.min_level}-{config.max_level}"
+            'School level must look like "Grade 3" or "Year 3" '
+            '(optionally with a level name, e.g. "Grade 3 (Novas)")'
         )
 
     term = match.group(1).capitalize()
     level = int(match.group(2))
     end_level = int(match.group(3)) if match.group(3) else None
-    if level < config.min_level or level > config.max_level:
-        raise ValueError(
-            f"{normalized_country} school level must be {config.term} "
-            f"{config.min_level}-{config.max_level}"
-        )
+    min_level, max_level = (config.min_level, config.max_level) if config else (1, 13)
+    range_label = config.country if config else "School"
+
+    if level < min_level or level > max_level:
+        raise ValueError(f"{range_label} level must be {term} {min_level}-{max_level}")
 
     # Preserve optional parenthetical label, e.g. "(Cadets)" from "Grade 4 (Cadets)"
     paren_match = re.search(r"\(.*?\)", normalized_level)
     suffix = f" {paren_match.group(0)}" if paren_match else ""
 
     if end_level is not None:
-        if end_level < level or end_level > config.max_level:
-            raise ValueError(
-                f"{normalized_country} school level must be {config.term} "
-                f"{config.min_level}-{config.max_level}"
-            )
+        if end_level < level or end_level > max_level:
+            raise ValueError(f"{range_label} level must be {term} {min_level}-{max_level}")
         return f"{term} {level}–{end_level}{suffix}"
 
     return f"{term} {level}{suffix}"
