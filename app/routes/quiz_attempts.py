@@ -1,12 +1,14 @@
 from datetime import datetime, timezone
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.database.mongodb import db
+from app.core.security import get_current_student
 from app.models.quiz_attempt import StartAttempt, ProgressUpdate
 from app.services.scoring import calculate_score
 from app.services.ranking_scheduler import schedule_ranking_regen
 from app.services.results_visibility import results_visible
+from app.services.quiz_schedule import enforce_quiz_access
 
 router = APIRouter(
     prefix="/quiz-attempts",
@@ -193,10 +195,28 @@ async def get_quiz_or_404(quiz_id: str) -> dict:
     return quiz
 
 
+async def get_authenticated_student(student_id: str, token: dict) -> dict:
+    """Resolve the requested student and require that the JWT owns the account."""
+    if not ObjectId.is_valid(token.get("user_id", "")):
+        raise HTTPException(status_code=401, detail="Invalid student identity")
+
+    student = await db.users.find_one({
+        "_id": ObjectId(token["user_id"]),
+        "student_id": student_id,
+        "role": "student",
+    })
+    if not student:
+        raise HTTPException(status_code=403, detail="You can only access your own quiz attempt")
+    return student
+
+
 # ─── Start Attempt ────────────────────────────────────────────────────────────
 
 @router.post("/start")
-async def start_attempt(payload: StartAttempt):
+async def start_attempt(
+    payload: StartAttempt,
+    token: dict = Depends(get_current_student),
+):
     """
     Start or resume a quiz attempt.
     Reads timer_mode and timer_value from the quiz and stores derived
@@ -204,70 +224,8 @@ async def start_attempt(payload: StartAttempt):
     """
     quiz = await get_quiz_or_404(payload.quiz_id)
 
-    student = await db.users.find_one({"student_id": payload.student_id})
-    if student:
-        if student.get("organization_id"):
-            # Organization students must hold one of their school's licences.
-            if student.get("licensed") is False:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "licence_required",
-                        "message": (
-                            "Your school hasn't activated your account for quizzes yet. "
-                            "Please ask your coordinator to assign you a licence."
-                        ),
-                    },
-                )
-            # An admin-assigned quiz is released to the school's students only
-            # after the organization schedules a start window for it.
-            from app.services.quiz_schedule import org_assignment_access
-            if await org_assignment_access(quiz, student) == "org_unscheduled":
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "org_not_scheduled",
-                        "message": (
-                            "Your school hasn't scheduled this quiz yet. "
-                            "Check back once your coordinator sets a time."
-                        ),
-                    },
-                )
-        else:
-            # Solo students must hold their own paid annual access.
-            if student.get("subscription_status") != "active":
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "payment_required",
-                        "message": (
-                            "Activate your Quest X access from the Billing page "
-                            "to unlock quizzes."
-                        ),
-                    },
-                )
-            # Honour a start time the student booked for this quiz.
-            sched = await db.student_quiz_schedules.find_one({
-                "student_id": payload.student_id,
-                "quiz_id": payload.quiz_id,
-            })
-            opens_at = sched.get("opens_at") if sched else None
-            if isinstance(opens_at, str):
-                try:
-                    opens_at = datetime.fromisoformat(opens_at.replace("Z", ""))
-                except ValueError:
-                    opens_at = None
-            if opens_at and datetime.utcnow() < opens_at:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "code": "scheduled",
-                        "message": (
-                            f"You scheduled this quiz for {opens_at.isoformat()}. "
-                            "Come back then."
-                        ),
-                    },
-                )
+    student = await get_authenticated_student(payload.student_id, token)
+    await enforce_quiz_access(quiz, student)
 
     # Block if already submitted
     existing_submission = await db.submissions.find_one({
@@ -362,7 +320,11 @@ async def start_attempt(payload: StartAttempt):
 # ─── Save Progress ────────────────────────────────────────────────────────────
 
 @router.patch("/{attempt_id}/progress")
-async def save_progress(attempt_id: str, payload: ProgressUpdate):
+async def save_progress(
+    attempt_id: str,
+    payload: ProgressUpdate,
+    token: dict = Depends(get_current_student),
+):
     """
     Autosave endpoint.
     - Saves answers and current position.
@@ -377,6 +339,8 @@ async def save_progress(attempt_id: str, payload: ProgressUpdate):
     attempt = await db.quiz_attempts.find_one({"_id": ObjectId(attempt_id)})
     if not attempt:
         raise HTTPException(status_code=404, detail="Attempt not found")
+
+    await get_authenticated_student(attempt["student_id"], token)
 
     if attempt.get("status") != "in_progress":
         raise HTTPException(status_code=400, detail="Cannot update a completed attempt")
@@ -435,12 +399,18 @@ async def save_progress(attempt_id: str, payload: ProgressUpdate):
 # ─── Resume Attempt ───────────────────────────────────────────────────────────
 
 @router.get("/resume/{quiz_id}/{student_id}")
-async def resume_attempt(quiz_id: str, student_id: str):
+async def resume_attempt(
+    quiz_id: str,
+    student_id: str,
+    token: dict = Depends(get_current_student),
+):
     """
     Called on page refresh / reconnect.
     Returns the current attempt with recalculated timer — frontend syncs its countdown from this.
     """
     quiz = await get_quiz_or_404(quiz_id)
+    student = await get_authenticated_student(student_id, token)
+    await enforce_quiz_access(quiz, student)
 
     attempt = await db.quiz_attempts.find_one({
         "quiz_id": quiz_id,
@@ -485,7 +455,10 @@ async def resume_attempt(quiz_id: str, student_id: str):
 # ─── Submit Attempt ───────────────────────────────────────────────────────────
 
 @router.post("/{attempt_id}/submit")
-async def submit_attempt(attempt_id: str):
+async def submit_attempt(
+    attempt_id: str,
+    token: dict = Depends(get_current_student),
+):
     """
     Manual submit by the student.
     Idempotent — repeated calls are safe.
@@ -496,6 +469,8 @@ async def submit_attempt(attempt_id: str):
     attempt = await db.quiz_attempts.find_one({"_id": ObjectId(attempt_id)})
     if not attempt:
         raise HTTPException(status_code=404, detail="Attempt not found")
+
+    student = await get_authenticated_student(attempt["student_id"], token)
 
     if attempt.get("status") != "in_progress":
         raise HTTPException(
@@ -519,8 +494,6 @@ async def submit_attempt(attempt_id: str):
     )
 
     # Fetch student to denormalize ranking scope fields onto submission
-    student = await db.users.find_one({"student_id": attempt["student_id"]})
-
     submission_payload = {
         "quiz_id": attempt["quiz_id"],
         "student_id": attempt["student_id"],

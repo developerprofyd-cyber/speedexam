@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from bson import ObjectId
 from app.core.cache import cache_get_json, cache_set_json
-from app.core.security import viewer_is_admin
+from app.core.security import get_current_admin, viewer_is_admin
 from app.database.mongodb import db
 from app.services.ranking import generate_rankings
 from app.services.results_visibility import results_visible
@@ -174,7 +174,7 @@ async def global_leaderboard(
 # ─── Regenerate Rankings ──────────────────────────────────────────────────────
 
 @router.post("/generate/{quiz_id}")
-async def regenerate_rankings(quiz_id: str):
+async def regenerate_rankings(quiz_id: str, admin: dict = Depends(get_current_admin)):
     """
     Manually trigger ranking generation for a quiz.
     Useful after admin edits or data corrections.

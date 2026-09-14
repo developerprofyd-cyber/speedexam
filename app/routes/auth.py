@@ -1,5 +1,5 @@
 # pyrefly: ignore [missing-import]
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from datetime import datetime, timedelta
 import asyncio
 import random
@@ -9,6 +9,7 @@ from bson import ObjectId
 from app.database.mongodb import db
 import csv
 import io
+from openpyxl import load_workbook
 from pydantic import EmailStr
 from app.core.email import send_otp_email, send_student_welcome_email
 from app.core.config import settings
@@ -37,7 +38,8 @@ from app.models.organization import (
 from app.core.security import (
     hash_password,
     verify_password,
-    create_access_token
+    create_access_token,
+    get_current_org,
 )
 from app.services.student_accounts import send_otp, student_public
 
@@ -324,6 +326,7 @@ async def student_login(user: UserLogin):
     return await _login_student(db_user, user.password)
 @router.post("/student/register/organization/upload")
 async def register_organization_students_csv(
+    org: dict = Depends(get_current_org),
     organization_id: Optional[str] = Form(None),
     organization_email: Optional[EmailStr] = Form(None),
     organization_name: Optional[str] = Form(None),
@@ -336,32 +339,72 @@ async def register_organization_students_csv(
     year_group: Optional[str] = Form(None),
     file: UploadFile = File(...),
 ):
-    if not file.filename.endswith(".csv"):
-        raise HTTPException(status_code=400, detail="Only .csv files are supported")
+    # The uploading org is whoever the bearer token says it is — the
+    # organization_id/organization_email form fields (sent by our own frontend
+    # for display/back-compat) are never trusted for identity, otherwise
+    # anyone who learned another verified org's id could add students to it.
+    filename = file.filename or ""
+    is_xlsx = filename.lower().endswith(".xlsx")
+    if not (filename.lower().endswith(".csv") or is_xlsx):
+        raise HTTPException(status_code=400, detail="Only .csv or .xlsx files are supported")
 
     raw_bytes = await file.read()
 
-    try:
-        decoded = raw_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise HTTPException(status_code=400, detail="File encoding must be UTF-8")
+    if is_xlsx:
+        # The downloadable template is an .xlsx with a dropdown on year_group
+        # (CSV has no way to express in-cell dropdowns) — accept it directly
+        # instead of forcing users through a manual "save as CSV" step.
+        try:
+            wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+            ws = wb.active
+            sheet_rows = ws.iter_rows(values_only=True)
+            header = [(str(c).strip() if c is not None else "") for c in (next(sheet_rows, None) or [])]
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not read the .xlsx file")
 
-    reader = csv.DictReader(io.StringIO(decoded))
+        fieldnames = header
+        rows = []
+        for values in sheet_rows:
+            if not values:
+                continue
+            row = {}
+            for key, value in zip(header, values):
+                if not key:
+                    continue
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                row[key] = "" if value is None else str(value).strip()
+            # Skip rows with no student data — including ones that only carry
+            # a value in the "Sample year_group" dropdown-reference column,
+            # which sits a few columns over from the real data (see the
+            # downloadable template) and is not a student field.
+            if not any(row.get(k) for k in ("first_name", "last_name", "email", "password")):
+                continue
+            rows.append(row)
+    else:
+        try:
+            decoded = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=400, detail="File encoding must be UTF-8")
+
+        reader = csv.DictReader(io.StringIO(decoded))
+        fieldnames = reader.fieldnames or []
+        rows = list(reader)
 
     batch_year_group = (year_group or "").strip() or None
     # year_group only has to be a column if there's no batch level to fall back on.
     required_cols = {"first_name", "last_name", "email", "password"}
     if not batch_year_group:
         required_cols.add("year_group")
-    if not required_cols.issubset(set(reader.fieldnames or [])):
-        missing = required_cols - set(reader.fieldnames or [])
+    if not required_cols.issubset(set(fieldnames)):
+        missing = required_cols - set(fieldnames)
         raise HTTPException(
             status_code=400,
-            detail=f"CSV missing required columns: {', '.join(missing)}"
+            detail=f"File missing required columns: {', '.join(missing)}"
         )
 
-    # Detect which optional columns are present in this CSV
-    fieldnames = set(reader.fieldnames or [])
+    # Detect which optional columns are present
+    fieldnames = set(fieldnames)
     has_phone = "phone" in fieldnames
     has_country = "country" in fieldnames
     has_state = "state" in fieldnames
@@ -376,7 +419,7 @@ async def register_organization_students_csv(
     students = []
     row_errors = []
 
-    for i, row in enumerate(reader, start=2):
+    for i, row in enumerate(rows, start=2):
         try:
             student = BulkStudentEntry(
                 first_name=row["first_name"].strip(),
@@ -395,20 +438,13 @@ async def register_organization_students_csv(
     if not students:
         raise HTTPException(
             status_code=400,
-            detail={"message": "No valid rows found in CSV", "row_errors": row_errors}
+            detail={"message": "No valid rows found in file", "row_errors": row_errors}
         )
 
     if len(students) > 200:
-        raise HTTPException(status_code=400, detail="CSV exceeds max of 200 students per upload")
+        raise HTTPException(status_code=400, detail="File exceeds max of 200 students per upload")
 
-    organization_doc = None
-    if organization_id:
-        try:
-            organization_doc = await db.organizations.find_one({"_id": ObjectId(organization_id)})
-        except Exception:
-            organization_doc = await db.organizations.find_one({"code": organization_id})
-    elif organization_email:
-        organization_doc = await db.organizations.find_one({"contact_email": organization_email})
+    organization_doc = await db.organizations.find_one({"_id": ObjectId(org["organization_id"])})
 
     if not organization_doc:
         raise HTTPException(

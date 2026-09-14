@@ -39,26 +39,39 @@ EOF
 
 # ── 2. Redis (optional — needs root) ────────────────────────────────────────
 log "Redis"
-if command -v redis-cli >/dev/null && redis-cli ping >/dev/null 2>&1; then
-  ok "already running"
-elif have_sudo; then
-  sudo apt-get update -qq
-  sudo apt-get install -y -qq redis-server
-  if ! grep -q "QuestX cache tuning" /etc/redis/redis.conf 2>/dev/null; then
-    sudo tee -a /etc/redis/redis.conf >/dev/null <<'EOF'
+if ! command -v redis-cli >/dev/null; then
+  if have_sudo; then
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq redis-server
+  else
+    warn "not installed and no passwordless sudo — run once by hand:"
+    warn "    sudo bash deploy/vps-setup.sh"
+    warn "the API works without Redis (caching just stays off)"
+  fi
+fi
+
+# Apply/verify the memory tuning every run — must not be skipped just because
+# Redis was already running (e.g. installed by hand before this script
+# existed): that left maxmemory unset (0 = unbounded) with no eviction policy
+# indefinitely, since "already running" used to short-circuit this whole step.
+if command -v redis-cli >/dev/null; then
+  if have_sudo; then
+    if ! grep -q "QuestX cache tuning" /etc/redis/redis.conf 2>/dev/null; then
+      sudo tee -a /etc/redis/redis.conf >/dev/null <<'EOF'
 
 # QuestX cache tuning
 maxmemory 384mb
 maxmemory-policy allkeys-lru
 EOF
+      sudo systemctl restart redis-server
+    fi
+    sudo systemctl enable --now redis-server >/dev/null 2>&1 || true
   fi
-  sudo systemctl enable --now redis-server >/dev/null 2>&1 || true
-  sudo systemctl restart redis-server
-  redis-cli ping >/dev/null 2>&1 && ok "installed and running"
-else
-  warn "not installed and no passwordless sudo — run once by hand:"
-  warn "    sudo bash deploy/vps-setup.sh"
-  warn "the API works without Redis (caching just stays off)"
+  if redis-cli ping >/dev/null 2>&1; then
+    ok "running (maxmemory=$(redis-cli CONFIG GET maxmemory | tail -1) bytes, policy=$(redis-cli CONFIG GET maxmemory-policy | tail -1))"
+  else
+    warn "installed but not responding — check: sudo systemctl status redis-server"
+  fi
 fi
 
 # ── 3. .env — append missing keys only, never overwrite ─────────────────────

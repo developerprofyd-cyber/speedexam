@@ -1,14 +1,16 @@
 from datetime import datetime, timedelta
 
 from bson import ObjectId
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from app.core.cache import cache_get_json, cache_set_json
+from app.core.security import get_current_admin
 from app.database.mongodb import db
 
 router = APIRouter(
     prefix="/admin",
     tags=["Admin"],
+    dependencies=[Depends(get_current_admin)],
 )
 
 

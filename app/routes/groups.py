@@ -4,16 +4,17 @@ from datetime import datetime
 from uuid import uuid4
 
 from bson import ObjectId
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
 from app.core.schooling import normalize_country, normalize_school_level
-from app.core.security import hash_password
+from app.core.security import get_current_admin, hash_password
 from app.database.mongodb import db
 from app.models.group import GroupCreate, GroupUpdate
 
 router = APIRouter(
     prefix="/groups",
-    tags=["Groups"]
+    tags=["Groups"],
+    dependencies=[Depends(get_current_admin)],
 )
 
 

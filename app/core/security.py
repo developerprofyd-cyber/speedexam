@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from passlib.context import CryptContext
@@ -146,6 +146,28 @@ def get_current_user(
     Use when an endpoint is accessible to multiple roles.
     """
     return _decode_token(credentials)
+
+
+def get_token_from_header_or_query(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_optional),
+    token: str | None = Query(
+        None,
+        description="JWT, only as a fallback for links a browser navigates to "
+        "directly (certificates, exports) that can't carry an Authorization header.",
+    ),
+) -> dict:
+    """
+    Same identity check as get_current_user, but also accepts the JWT via a
+    `token` query param — needed for endpoints reached by a plain <a href> or
+    <iframe src> (downloads/certificates), which can't attach a header.
+    """
+    raw = credentials.credentials if credentials else token
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    try:
+        return jwt.decode(raw, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
 
 
 def viewer_is_admin(

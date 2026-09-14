@@ -11,7 +11,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 
 from app.core.schooling import extract_level
-from app.core.security import get_current_admin
+from app.core.security import get_current_admin, get_current_user
 from app.core.storage import upload_file_to_storage
 from app.database.mongodb import db
 from app.models.quiz import (
@@ -106,7 +106,7 @@ def _process_question_images(quiz_data: dict) -> None:
 
 
 @router.post("/upload-image")
-async def upload_quiz_image(file: UploadFile = File(...)):
+async def upload_quiz_image(file: UploadFile = File(...), admin: dict = Depends(get_current_admin)):
     if not file.filename:
         raise HTTPException(status_code=400, detail="Image filename is required")
 
@@ -126,7 +126,7 @@ async def upload_quiz_image(file: UploadFile = File(...)):
 
 
 @router.post("/create")
-async def create_quiz(quiz: QuizCreate):
+async def create_quiz(quiz: QuizCreate, admin: dict = Depends(get_current_admin)):
     quiz_data = quiz.model_dump()
     _process_question_images(quiz_data)
     quiz_data["created_at"] = datetime.utcnow()
@@ -175,9 +175,12 @@ async def create_quiz(quiz: QuizCreate):
         **({"auto_assigned_to_year_group": year_group.strip()} if year_group and year_group.strip() else {}),
         **({"auto_assigned_to_level": level.strip()} if level and level.strip() else {}),
     }
-# get all quizzes (paginated)
+# get all quizzes (paginated) — admin quiz-management table; includes full
+# question/answer data, so it's admin-only (students get their own filtered
+# list from /students/available-quizzes/{student_id}).
 @router.get("/")
 async def get_quizzes(
+    admin: dict = Depends(get_current_admin),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     search: str | None = Query(None, description="matches the quiz title"),
@@ -210,12 +213,11 @@ async def get_past_quizzes():
         quizzes.append(quiz)
     return quizzes
 
-# get single quiz (with optional access control checks)
+# get single quiz (with access control checks)
 @router.get("/{quiz_id}")
 async def get_quiz(
     quiz_id: str,
-    user_role: str = Query(None), # "student" or "admin"
-    student_id: str = Query(None)
+    token: dict = Depends(get_current_user),
 ):
     if not ObjectId.is_valid(quiz_id):
         raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
@@ -232,60 +234,66 @@ async def get_quiz(
     # Expiry and access window checks
     now_str = datetime.utcnow().isoformat()
 
-    # If the user is a student, we enforce access restrictions
-    if user_role == "student":
-        # Fetch the student early so an org-set schedule can override the
-        # quiz's own window for that org's students.
-        student = None
-        if student_id:
-            student = await db.users.find_one({"student_id": student_id})
-            if not student:
-                raise HTTPException(status_code=404, detail="Student not found")
-            student_org_id = student.get("organization_id")
-            if student_org_id:
-                # Organization students must hold one of their school's licences.
-                if student.get("licensed") is False:
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "code": "licence_required",
-                            "message": (
-                                "Your school hasn't activated your account for quizzes yet. "
-                                "Please ask your coordinator to assign you a licence."
-                            ),
-                        },
-                    )
-                # An admin-assigned quiz is released to the school's students
-                # only after the organization schedules a start window for it.
-                access = await org_assignment_access(quiz, student)
-                if access == "org_unscheduled":
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "code": "org_not_scheduled",
-                            "message": (
-                                "Your school hasn't scheduled this quiz yet. "
-                                "You'll be able to take it once your coordinator picks a time."
-                            ),
-                        },
-                    )
-                window = await org_window(quiz["_id"], student_org_id)
-                quiz = overlay_window(quiz, window)
-            else:
-                # Solo students must hold their own paid annual access.
-                if student.get("subscription_status") != "active":
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "code": "payment_required",
-                            "message": (
-                                "Activate your Quest X access from the Billing page "
-                                "to unlock quizzes."
-                            ),
-                        },
-                    )
-                s_window = await student_window(quiz["_id"], student_id)
-                quiz = overlay_student_window(quiz, s_window)
+    is_admin = token.get("role") == "admin"
+
+    # Every non-admin caller must be a real, verified student — the role and
+    # identity come from the JWT, never from client-supplied query params
+    # (those used to be trusted outright, which let anyone skip every check
+    # below just by omitting them).
+    if not is_admin:
+        if token.get("role") != "student" or not ObjectId.is_valid(token.get("user_id", "")):
+            raise HTTPException(status_code=403, detail="Access denied")
+
+        student = await db.users.find_one({"_id": ObjectId(token["user_id"]), "role": "student"})
+        if not student:
+            raise HTTPException(status_code=404, detail="Student not found")
+        student_id = student["student_id"]
+
+        student_org_id = student.get("organization_id")
+        if student_org_id:
+            # Organization students must hold one of their school's licences.
+            if student.get("licensed") is False:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "licence_required",
+                        "message": (
+                            "Your school hasn't activated your account for quizzes yet. "
+                            "Please ask your coordinator to assign you a licence."
+                        ),
+                    },
+                )
+            # An admin-assigned quiz is released to the school's students
+            # only after the organization schedules a start window for it.
+            access = await org_assignment_access(quiz, student)
+            if access == "org_unscheduled":
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "org_not_scheduled",
+                        "message": (
+                            "Your school hasn't scheduled this quiz yet. "
+                            "You'll be able to take it once your coordinator picks a time."
+                        ),
+                    },
+                )
+            window = await org_window(quiz["_id"], student_org_id)
+            quiz = overlay_window(quiz, window)
+        else:
+            # Solo students must hold their own paid annual access.
+            if student.get("subscription_status") != "active":
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "payment_required",
+                        "message": (
+                            "Activate your Quest X access from the Billing page "
+                            "to unlock quizzes."
+                        ),
+                    },
+                )
+            s_window = await student_window(quiz["_id"], student_id)
+            quiz = overlay_student_window(quiz, s_window)
 
         opens_at = quiz.get("access_opens")
         closes_at = quiz.get("access_closes")
@@ -304,88 +312,87 @@ async def get_quiz(
                 detail="Access restricted: The deadline for this quiz has passed."
             )
 
-        # Check access type restrictions
-        access_type = quiz.get("access_type", "Student Login Portal")
-        if access_type == "Student Login Portal" and not student_id:
-            raise HTTPException(
-                status_code=403,
-                detail="Access restricted: This quiz requires logging in through the Student Login Portal."
-            )
-
         # Check assignment access
-        if student_id:
-            year_group = student.get("year_group")
-            org_id = student.get("organization_id")
-            user_id = str(student.get("_id"))
-            # Country-agnostic level ("Novas" etc). Derive on the fly for
-            # students registered before the `level` field existed.
-            level = student.get("level") or extract_level(year_group)
-            session_name = student.get("session")
+        year_group = student.get("year_group")
+        org_id = student.get("organization_id")
+        user_id = str(student.get("_id"))
+        # Country-agnostic level ("Novas" etc). Derive on the fly for
+        # students registered before the `level` field existed.
+        level = student.get("level") or extract_level(year_group)
+        session_name = student.get("session")
 
-            # Groups this student belongs to (ids as strings, matching how
-            # assignment target_ids are stored by the /assign endpoint).
-            student_group_ids = {
-                str(gid)
-                for gid in await db.groups.distinct(
-                    "_id", {"student_ids": {"$in": [student_id, user_id]}}
-                )
-            }
+        # Groups this student belongs to (ids as strings, matching how
+        # assignment target_ids are stored by the /assign endpoint).
+        student_group_ids = {
+            str(gid)
+            for gid in await db.groups.distinct(
+                "_id", {"student_ids": {"$in": [student_id, user_id]}}
+            )
+        }
 
-            has_access = False
-            async for assignment in db.quiz_assignments.find({"quiz_id": quiz_id}):
-                t_type = assignment.get("target_type")
-                t_ids = assignment.get("target_ids", [])
+        has_access = False
+        async for assignment in db.quiz_assignments.find({"quiz_id": quiz_id}):
+            t_type = assignment.get("target_type")
+            t_ids = assignment.get("target_ids", [])
 
-                if t_type == "everyone":
+            if t_type == "everyone":
+                has_access = True
+                break
+            elif t_type == "individual" and (student_id in t_ids or user_id in t_ids):
+                has_access = True
+                break
+            elif t_type == "year_group" and year_group in t_ids:
+                has_access = True
+                break
+            elif t_type == "level" and level and level in t_ids and not org_id:
+                # Level-based auto-assignment is solo-only. Organization
+                # students only gain access via the "organization" branch
+                # below, once their org is explicitly assigned.
+                session_filter = assignment.get("session_filter")
+                if not session_filter or session_filter == session_name:
                     has_access = True
                     break
-                elif t_type == "individual" and (student_id in t_ids or user_id in t_ids):
+            elif t_type == "session" and session_name and session_name in t_ids:
+                has_access = True
+                break
+            elif t_type == "organization" and org_id and org_id in t_ids:
+                # An org-target assignment only reaches this student if
+                # their own level matches the quiz's level — an org has
+                # students at several levels, and assigning the org
+                # doesn't broadcast to every level in it.
+                quiz_level = quiz.get("level")
+                if not quiz_level or level == quiz_level:
                     has_access = True
                     break
-                elif t_type == "year_group" and year_group in t_ids:
-                    has_access = True
-                    break
-                elif t_type == "level" and level and level in t_ids and not org_id:
-                    # Level-based auto-assignment is solo-only. Organization
-                    # students only gain access via the "organization" branch
-                    # below, once their org is explicitly assigned.
-                    session_filter = assignment.get("session_filter")
-                    if not session_filter or session_filter == session_name:
-                        has_access = True
-                        break
-                elif t_type == "session" and session_name and session_name in t_ids:
-                    has_access = True
-                    break
-                elif t_type == "organization" and org_id and org_id in t_ids:
-                    # An org-target assignment only reaches this student if
-                    # their own level matches the quiz's level — an org has
-                    # students at several levels, and assigning the org
-                    # doesn't broadcast to every level in it.
-                    quiz_level = quiz.get("level")
-                    if not quiz_level or level == quiz_level:
-                        has_access = True
-                        break
-                elif t_type == "group" and student_group_ids.intersection(t_ids):
-                    has_access = True
-                    break
+            elif t_type == "group" and student_group_ids.intersection(t_ids):
+                has_access = True
+                break
 
-            if not has_access:
-                raise HTTPException(status_code=403, detail="Access restricted: You are not assigned to this quiz.")
+        if not has_access:
+            raise HTTPException(status_code=403, detail="Access restricted: You are not assigned to this quiz.")
+
+        # The quiz-taker is never sent the answer key — scoring happens
+        # server-side in /submissions/submit. Reading it here (e.g. from the
+        # network tab) would let a student see every answer before
+        # submitting.
+        for question in quiz.get("questions", []):
+            question.pop("correct_answer", None)
 
     return quiz
 
 @router.post("/{quiz_id}/assign")
 async def assign_quiz(
     quiz_id: str,
-    assignment: QuizAssignmentCreate
+    assignment: QuizAssignmentCreate,
+    admin: dict = Depends(get_current_admin),
 ):
     if not ObjectId.is_valid(quiz_id):
         raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
-        
+
     quiz = await db.quizzes.find_one({"_id": ObjectId(quiz_id)})
     if not quiz:
         raise HTTPException(status_code=404, detail="Quiz not found")
-        
+
     assignment_data = assignment.model_dump()
     assignment_data["quiz_id"] = quiz_id
     assignment_data["assigned_at"] = datetime.utcnow().isoformat()
@@ -427,7 +434,8 @@ async def assign_quiz(
 @router.put("/{quiz_id}")
 async def update_quiz(
     quiz_id: str,
-    quiz: QuizCreate
+    quiz: QuizCreate,
+    admin: dict = Depends(get_current_admin),
 ):
     quiz_data = quiz.model_dump()
     _process_question_images(quiz_data)
@@ -540,7 +548,8 @@ async def set_results_visibility(
 
 @router.delete("/{quiz_id}")
 async def delete_quiz(
-    quiz_id: str
+    quiz_id: str,
+    admin: dict = Depends(get_current_admin),
 ):
 
     await db.quizzes.delete_one(

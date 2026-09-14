@@ -1,9 +1,10 @@
 from datetime import datetime
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
-from app.core.security import viewer_is_admin
+from app.core.security import get_current_student
 from app.database.mongodb import db
 from app.services.results_visibility import results_visible
+from app.services.quiz_schedule import enforce_quiz_access
 
 from app.models.submission import (
     SubmissionCreate
@@ -22,7 +23,10 @@ router = APIRouter(
 
 
 @router.post("/submit")
-async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(viewer_is_admin)):
+async def submit_quiz(
+    submission: SubmissionCreate,
+    token: dict = Depends(get_current_student),
+):
     if not ObjectId.is_valid(submission.quiz_id):
         raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
 
@@ -40,6 +44,22 @@ async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(vie
             detail="Quiz already submitted by this student"
         )
 
+    # Fetch student to denormalize ranking scope fields onto submission, and to
+    # enforce the same payment/licence/schedule gate as starting the attempt —
+    # submission must never be reachable by a route that skips the start gate.
+    user_id = token.get("user_id")
+    if not ObjectId.is_valid(user_id or ""):
+        raise HTTPException(status_code=401, detail="Invalid student identity")
+
+    student = await db.users.find_one({
+        "_id": ObjectId(user_id),
+        "student_id": submission.student_id,
+        "role": "student",
+    })
+    if not student:
+        raise HTTPException(status_code=403, detail="You can only submit for your own student account")
+    await enforce_quiz_access(quiz, student)
+
     answers = [
         answer.normalized()
         for answer in submission.answers
@@ -49,9 +69,6 @@ async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(vie
         submission.quiz_id,
         answers
     )
-
-    # Fetch student to denormalize ranking scope fields onto submission
-    student = await db.users.find_one({"student_id": submission.student_id})
 
     payload = {
         "quiz_id": submission.quiz_id,
@@ -84,7 +101,7 @@ async def submit_quiz(submission: SubmissionCreate, is_admin: bool = Depends(vie
         "submission_id": str(insert_result.inserted_id),
     }
 
-    if is_admin or results_visible(quiz):
+    if results_visible(quiz):
         response["score"] = result["score"]
         response["percentage"] = result["percentage"]
     else:

@@ -6,6 +6,10 @@ its students (stored in `org_quiz_schedules`). For that org's students, this
 window replaces the quiz's own `access_opens` / `access_closes`.
 """
 
+from datetime import datetime
+
+from fastapi import HTTPException
+
 from app.core.schooling import extract_level
 from app.database.mongodb import db
 
@@ -155,3 +159,95 @@ def overlay_student_window(quiz: dict, window: dict | None) -> dict:
     q["access_closes"] = window.get("access_closes")
     q["student_scheduled"] = True
     return q
+
+
+# ── Shared access gate ───────────────────────────────────────────────────────
+# The single source of truth for "may this student act on this quiz right now"
+# (starting an attempt, submitting, etc). Every route that lets a student touch
+# a quiz's content or record a result must call this — checking it in only one
+# of those places lets the others be reached ungated.
+
+
+async def enforce_quiz_access(quiz: dict, student: dict) -> None:
+    """Raise 403 if `student` isn't currently allowed to take `quiz`.
+
+    - Organization students need a licence from their school, and the school
+      must have scheduled a start window for an org-assigned quiz.
+    - Solo students need their own active paid access, and if they booked a
+      start time for this quiz, that time must have arrived.
+    """
+    if student.get("status", "active") != "active":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "student_inactive",
+                "message": "This student account is not active.",
+            },
+        )
+
+    access = await org_assignment_access(quiz, student)
+    if access == "denied":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "quiz_not_assigned",
+                "message": "This quiz is not assigned to this student.",
+            },
+        )
+
+    if student.get("organization_id"):
+        if student.get("licensed") is False:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "licence_required",
+                    "message": (
+                        "Your school hasn't activated your account for quizzes yet. "
+                        "Please ask your coordinator to assign you a licence."
+                    ),
+                },
+            )
+        if access == "org_unscheduled":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "org_not_scheduled",
+                    "message": (
+                        "Your school hasn't scheduled this quiz yet. "
+                        "Check back once your coordinator sets a time."
+                    ),
+                },
+            )
+    else:
+        if student.get("subscription_status") != "active":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "payment_required",
+                    "message": (
+                        "Activate your Quest X access from the Billing page "
+                        "to unlock quizzes."
+                    ),
+                },
+            )
+        sched = await db.student_quiz_schedules.find_one({
+            "student_id": student.get("student_id"),
+            "quiz_id": str(quiz["_id"]),
+        })
+        opens_at = sched.get("opens_at") if sched else None
+        if isinstance(opens_at, str):
+            try:
+                opens_at = datetime.fromisoformat(opens_at.replace("Z", ""))
+            except ValueError:
+                opens_at = None
+        if opens_at and datetime.utcnow() < opens_at:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "scheduled",
+                    "message": (
+                        f"You scheduled this quiz for {opens_at.isoformat()}. "
+                        "Come back then."
+                    ),
+                },
+            )
