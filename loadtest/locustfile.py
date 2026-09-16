@@ -4,6 +4,10 @@ Locust load test — simulates students taking the load-test quiz end to end:
     login → GET quiz → start attempt → N autosaves → submit → view leaderboard
     → then stay in a light read loop (leaderboard / dashboard) to hold concurrency.
 
+A minority of simulated users instead exercise real signup (POST
+/auth/student/register with a freshly generated email) followed immediately
+by a real login — see SignupJourney below. Tune the mix with LT_SIGNUP_WEIGHT.
+
 Prereq:  python -m loadtest.seed_loadtest --num 6000   (writes config.json)
 
 Run (single machine, all cores):
@@ -22,6 +26,12 @@ Tunables (env vars):
                    (ignores --users/--spawn-rate; see StagedShape below)
     LT_READ_ONLY   "1" → skip start/autosave/submit, only login + read loop
                    (a much gentler probe that writes almost nothing to prod)
+    LT_SIGNUP_WEIGHT  relative weight of SignupStudent vs. Student  (default 1)
+    LT_LOGIN_WEIGHT   relative weight of Student (pre-seeded login) (default 9)
+                   e.g. defaults give ~10% of simulated users a real signup.
+                   Each signup sends a real OTP email — coordinate with your
+                   email provider before running this at full scale, or set
+                   LT_SIGNUP_WEIGHT=0 to disable it entirely.
 
 For a true "everyone submits at once" spike use a high --spawn-rate and
 LT_THINK_MIN=0 LT_THINK_MAX=1, or LT_SHAPE=staged.
@@ -32,6 +42,8 @@ A concise p50/p95/p99 + RPS + failure summary is printed when the run ends.
 import json
 import os
 import random
+import time
+import uuid
 from pathlib import Path
 
 from locust import HttpUser, TaskSet, LoadTestShape, between, events, task
@@ -53,6 +65,8 @@ AUTOSAVES = int(os.environ.get("LT_AUTOSAVES", "6"))
 THINK_MIN = float(os.environ.get("LT_THINK_MIN", "1"))
 THINK_MAX = float(os.environ.get("LT_THINK_MAX", "4"))
 READ_ONLY = os.environ.get("LT_READ_ONLY", "") in ("1", "true", "yes")
+SIGNUP_WEIGHT = int(os.environ.get("LT_SIGNUP_WEIGHT", "1"))
+LOGIN_WEIGHT = int(os.environ.get("LT_LOGIN_WEIGHT", "9"))
 
 
 @events.test_start.add_listener
@@ -217,6 +231,70 @@ class QuizJourney(TaskSet):
 class Student(HttpUser):
     tasks = [QuizJourney]
     wait_time = between(THINK_MIN, THINK_MAX)
+    weight = LOGIN_WEIGHT
+
+
+class SignupJourney(TaskSet):
+    """
+    Real signup, exercised end to end: POST /auth/student/register with a
+    freshly generated (never-before-seen) email, then immediately log in with
+    it — email verification is currently a no-op on first login (see
+    _login_student in app/routes/auth.py), so a fresh signup can log in right
+    away, same as production behavior today.
+
+    Deliberately does NOT attempt the quiz: a freshly registered solo student
+    has no active subscription (see seed_loadtest.py), so get_quiz/start would
+    just hit the paywall — this task exists to load-test the registration +
+    first-login path itself, not the quiz flow.
+    """
+
+    def on_start(self):
+        self.done = False
+
+    @task
+    def step(self):
+        if self.done:
+            self._idle()
+            return
+        self.done = True  # one signup per simulated user, then idle
+        uniq = f"{int(time.time())}-{uuid.uuid4().hex[:10]}"
+        email = f"loadtest-signup+{uniq}@example.com"
+        payload = {
+            "first_name": "Load",
+            "last_name": "Signup",
+            "email": email,
+            "password": PASSWORD,
+            "student_type": "solo",
+            "year_group": "Grade 5",
+            "country": "USA",
+        }
+        with self.client.post(
+            "/auth/student/register", json=payload,
+            name="00 signup", catch_response=True,
+        ) as r:
+            if r.status_code != 200:
+                r.failure(f"HTTP {r.status_code}")
+                return
+        with self.client.post(
+            "/auth/student/login",
+            json={"email": email, "password": PASSWORD},
+            name="01b signup-login", catch_response=True,
+        ) as r:
+            if r.status_code == 200:
+                self.token = r.json()["access_token"]
+            else:
+                r.failure(f"HTTP {r.status_code}")
+
+    def _idle(self):
+        self.client.get(f"/rankings/{QUIZ_ID}/global", name="06 leaderboard")
+
+
+class SignupStudent(HttpUser):
+    """A minority of simulated users go through real signup instead of the
+    pre-seeded login — see SIGNUP_WEIGHT/LOGIN_WEIGHT above."""
+    tasks = [SignupJourney]
+    wait_time = between(THINK_MIN, THINK_MAX)
+    weight = SIGNUP_WEIGHT
 
 
 # ── Optional staged profile: ramp → hold → submit spike → drain ─────────────

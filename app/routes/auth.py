@@ -60,7 +60,7 @@ def _student_token(user: dict) -> str:
 
 async def _login_student(user: dict, password: str) -> dict:
     """Shared student login: verify password, enforce email verification."""
-    if not verify_password(password, user["password"]):
+    if not await asyncio.to_thread(verify_password, password, user["password"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     # --- Email verification (OTP) on first login — temporarily disabled ---
@@ -97,7 +97,7 @@ async def unified_login(payload: UserLogin):
     if user:
         role = user.get("role")
         if role == "admin":
-            if not verify_password(payload.password, user["password"]):
+            if not await asyncio.to_thread(verify_password, payload.password, user["password"]):
                 raise HTTPException(status_code=401, detail="Invalid credentials")
             return {
                 "access_token": create_access_token({"user_id": str(user["_id"]), "role": "admin"}),
@@ -109,7 +109,7 @@ async def unified_login(payload: UserLogin):
 
     org = await db.organizations.find_one({"contact_email": email})
     if org:
-        if not org.get("password") or not verify_password(payload.password, org["password"]):
+        if not org.get("password") or not await asyncio.to_thread(verify_password, payload.password, org["password"]):
             raise HTTPException(status_code=401, detail="Invalid credentials")
         if not org.get("is_verified"):
             raise HTTPException(
@@ -166,7 +166,7 @@ async def admin_register(admin: AdminRegister):
     payload = {
         "name": admin.name,
         "email": admin.email,
-        "password": hash_password(admin.password),
+        "password": await asyncio.to_thread(hash_password, admin.password),
         "role": "admin"
     }
 
@@ -198,9 +198,8 @@ async def admin_login(admin: AdminLogin):
             detail="Invalid credentials"
         )
 
-    if not verify_password(
-        admin.password,
-        db_user["password"]
+    if not await asyncio.to_thread(
+        verify_password, admin.password, db_user["password"]
     ):
         raise HTTPException(
             status_code=401,
@@ -252,7 +251,7 @@ async def register_student(user: UserCreate):
         # the student later edits their display name in the portal.
         "legal_name": f"{user.first_name} {user.last_name}".strip(),
         "email": user.email,
-        "password": hash_password(user.password),
+        "password": await asyncio.to_thread(hash_password, user.password),
 
         "role": "student",
 
@@ -499,7 +498,7 @@ async def register_organization_students_csv(
             "name": student.full_name,
             "legal_name": student.full_name,
             "email": student.email,
-            "password": hash_password(student.password),
+            "password": await asyncio.to_thread(hash_password, student.password),
             "role": "student",
             "student_type": "organization",
             "year_group": year_group,
@@ -634,7 +633,7 @@ async def organization_login(payload: OrganizationLogin):
             detail="This organization has no password set. Please re-register with a password."
         )
 
-    if not verify_password(payload.password, org["password"]):
+    if not await asyncio.to_thread(verify_password, payload.password, org["password"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     if not org.get("is_verified"):
@@ -695,7 +694,7 @@ async def organization_register(org: OrganizationRegister):
                     "city": org.city,
                     "state": org.state,
                     "address": org.address,
-                    "password": hash_password(org.password),
+                    "password": await asyncio.to_thread(hash_password, org.password),
                     "otp": otp,
                     "otp_expiry": otp_expiry
                 }
@@ -720,7 +719,7 @@ async def organization_register(org: OrganizationRegister):
             "city": org.city,
             "state": org.state,
             "address": org.address,
-            "password": hash_password(org.password),
+            "password": await asyncio.to_thread(hash_password, org.password),
             "code": org_code,
             "otp": otp,
             "otp_expiry": otp_expiry,
@@ -924,7 +923,7 @@ async def unified_reset_password(payload: ResetPasswordRequest):
     await collection.update_one(
         {"_id": account["_id"]},
         {
-            "$set": {"password": hash_password(payload.new_password)},
+            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
             "$unset": {"reset_otp": "", "reset_otp_expiry": ""},
         },
     )
@@ -975,7 +974,7 @@ async def student_reset_password(payload: ResetPasswordRequest):
         {"_id": user["_id"]},
         {
             "$set": {
-                "password": hash_password(payload.new_password)
+                "password": await asyncio.to_thread(hash_password, payload.new_password)
             },
             "$unset": {
                 "reset_otp": "",
@@ -1037,7 +1036,7 @@ async def organization_reset_password(payload: OrganizationResetPasswordRequest)
     await db.organizations.update_one(
         {"_id": org["_id"]},
         {
-            "$set": {"password": hash_password(payload.new_password)},
+            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
             "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
         }
     )
@@ -1095,7 +1094,7 @@ async def admin_reset_password(payload: ResetPasswordRequest):
     await db.users.update_one(
         {"_id": admin["_id"]},
         {
-            "$set": {"password": hash_password(payload.new_password)},
+            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
             "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
         }
     )

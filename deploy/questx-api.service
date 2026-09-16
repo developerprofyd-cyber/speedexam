@@ -19,5 +19,9 @@ TimeoutStopSec=15
 Restart=always
 RestartSec=3
 
+# Default fd limit (1024) is far below what 2500+ concurrent connections need
+# once you add the sockets each worker holds open to clients + MongoDB.
+LimitNOFILE=65535
+
 [Install]
 WantedBy=multi-user.target

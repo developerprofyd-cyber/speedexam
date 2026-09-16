@@ -90,6 +90,45 @@ log "Database indexes + migrations"
 "$PY" -m scripts.create_indexes || warn "index step failed (non-fatal)"
 "$PY" -m scripts.migrate_blogs_html --apply || warn "blog migration failed (non-fatal)"
 
+# ── 4.5. File descriptor limits ─────────────────────────────────────────────
+# Default nofile (1024) caps concurrent sockets well below what a load test
+# (or a real traffic spike) needs across gunicorn workers + their DB
+# connections. Raise system-wide, and patch pm2's own systemd unit if
+# `pm2 startup` created one — otherwise pm2 (and everything it spawns)
+# inherits the old 1024 limit regardless of what's set here.
+log "File descriptor limits"
+if have_sudo; then
+  if [ ! -f /etc/security/limits.d/99-questx.conf ]; then
+    sudo tee /etc/security/limits.d/99-questx.conf >/dev/null <<'EOF'
+* soft nofile 65535
+* hard nofile 65535
+EOF
+    ok "raised nofile to 65535 (takes effect on next login/service restart)"
+  else
+    ok "nofile limit already configured"
+  fi
+  PM2_UNIT="$(systemctl list-unit-files 2>/dev/null | awk '/^pm2-/{print $1}' | head -1)"
+  if [ -n "${PM2_UNIT}" ]; then
+    if ! sudo systemctl show "$PM2_UNIT" -p LimitNOFILE 2>/dev/null | grep -q 'LimitNOFILE=65535'; then
+      sudo mkdir -p "/etc/systemd/system/${PM2_UNIT}.d"
+      sudo tee "/etc/systemd/system/${PM2_UNIT}.d/limits.conf" >/dev/null <<'EOF'
+[Service]
+LimitNOFILE=65535
+EOF
+      sudo systemctl daemon-reload
+      sudo systemctl restart "$PM2_UNIT"
+      ok "patched ${PM2_UNIT} with LimitNOFILE=65535 and restarted it"
+    else
+      ok "${PM2_UNIT} already has LimitNOFILE=65535"
+    fi
+  else
+    warn "no pm2-*.service found — if pm2 isn't run under systemd, raise its"
+    warn "shell's ulimit -n before 'pm2 resurrect', or run 'pm2 startup' first"
+  fi
+else
+  warn "no passwordless sudo — ask an admin to raise nofile to 65535 for the app user"
+fi
+
 # ── 5. Process manager → gunicorn with workers ─────────────────────────────
 log "API process (gunicorn workers)"
 if ! command -v pm2 >/dev/null; then

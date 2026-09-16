@@ -407,7 +407,7 @@ async def org_update_student(
         update["name"] = f"{first} {last}".strip()
 
     if data.get("password"):
-        update["password"] = hash_password(data["password"])
+        update["password"] = await asyncio.to_thread(hash_password, data["password"])
 
     if data.get("status") in ("active", "suspended") and "status" not in update:
         update["status"] = data["status"]

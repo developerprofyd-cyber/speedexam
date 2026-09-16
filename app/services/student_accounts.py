@@ -78,7 +78,7 @@ async def create_pending_student(
         # this; a student editing their name in the portal only changes `name`.
         "legal_name": full_name,
         "email": email,
-        "password": hash_password(password),
+        "password": await asyncio.to_thread(hash_password, password),
         "role": "student",
         "student_type": student_type,
         "year_group": year_group,

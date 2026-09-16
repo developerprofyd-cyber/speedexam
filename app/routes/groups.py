@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 from datetime import datetime
@@ -263,7 +264,7 @@ async def upload_group_csv(group_id: str, file: UploadFile = File(...)):
             "last_name": last_name,
             "name": f"{first_name} {last_name}".strip(),
             "email": email,
-            "password": hash_password(password),
+            "password": await asyncio.to_thread(hash_password, password),
             "role": "student",
             "student_type": "solo",
             "year_group": normalized_year,

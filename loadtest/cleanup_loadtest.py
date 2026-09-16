@@ -21,7 +21,9 @@ async def cleanup(confirm: bool) -> None:
     async for q in db.quizzes.find({"title": QUIZ_TITLE}, {"_id": 1}):
         quiz_ids.append(str(q["_id"]))
 
-    email_re = {"$regex": r"^loadtest\+\d+@(example\.com|questx\.test)$"}
+    email_re = {
+        "$regex": r"^loadtest(\+\d+|-signup\+\d+-[0-9a-f]+)@(example\.com|questx\.test)$"
+    }
     sid_re = {"$regex": r"^loadtest-\d+$"}
 
     targets = {

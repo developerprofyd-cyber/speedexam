@@ -5,14 +5,22 @@ Run with:  gunicorn -c gunicorn.conf.py app.main:app
 
 Tuned for an 8 GB VPS shared with other apps. Each async UvicornWorker holds
 one event loop and handles many concurrent connections, so you need far fewer
-workers than the classic (2*cores)+1 rule. 3 workers ≈ 600-750 MB resident.
-Override with the WEB_CONCURRENCY env var.
+workers than the classic (2*cores)+1 rule — but ONLY as long as every request
+handler actually yields (await) instead of blocking that event loop. bcrypt
+password hashing/verification (login, signup, password reset) is CPU-bound
+and is now offloaded via asyncio.to_thread, so it no longer stalls the whole
+worker; before that fix, 3 workers could only serialize a handful of
+logins/sec, which is what caused the load test to time out / crash under
+concurrent traffic.
+
+Defaults to one worker per core (min 3) — override with WEB_CONCURRENCY if
+this VPS is shared with other apps and memory is tight (~200-250 MB/worker).
 """
 
 import os
 
 bind = os.getenv("BIND", "127.0.0.1:8000")
-workers = int(os.getenv("WEB_CONCURRENCY", "3"))
+workers = int(os.getenv("WEB_CONCURRENCY", str(max(3, os.cpu_count() or 3))))
 worker_class = "uvicorn.workers.UvicornWorker"
 
 # Recycle workers periodically to cap memory growth from long-lived processes.

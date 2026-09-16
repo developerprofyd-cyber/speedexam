@@ -19,6 +19,12 @@ Creates a throwaway quiz + an "everyone" assignment + N student accounts
 throwaway account password through `LOADTEST_PASSWORD` in the local `.env` or
 with the `--password` command-line option; it is never stored in source code.
 
+The same password is reused by `SignupStudent` (below) to register brand-new
+accounts through the real `/auth/student/register` endpoint, which enforces
+a password policy — pick one with 8+ characters, an uppercase letter, a
+lowercase letter and a digit, or every signup in the test will fail with a
+422.
+
 ```bash
 python -m loadtest.seed_loadtest --num 5000
 ```
@@ -32,6 +38,19 @@ after that the script drops them into the read loop.
 Point `--host` at the API base URL (no trailing slash). **Do not run this against
 production** unless you mean it — it writes submissions, attempts and rankings.
 
+**Deploy the concurrency fixes before a real 2500-user run.** A prior run at
+this scale crashed the API; root cause was `verify_password`/`hash_password`
+(bcrypt, ~200-300ms CPU-bound) being called directly inside `async def`
+route handlers, which blocks that whole worker's event loop — with only 3
+gunicorn workers, a burst of concurrent logins/signups serialized almost
+everything else behind it until requests timed out and gunicorn killed the
+worker. That's now fixed (bcrypt calls run via `asyncio.to_thread`), along
+with raising the OS file-descriptor limit (was the 1024 default, nowhere
+near enough sockets for 2500 concurrent connections + DB connections), the
+Mongo client's pool size/timeouts (was unbounded 30s hangs on saturation),
+and the gunicorn worker count (was hardcoded to 3 regardless of CPU count).
+Deploy these before testing, or you'll just reproduce the same crash.
+
 Ramp to 5,000 over ~25s, hold 15 min, use all CPU cores:
 
 ```bash
@@ -42,6 +61,32 @@ locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
 
 Interactive UI instead of `--headless`: drop the last three flags and open
 http://localhost:8089.
+
+### 2500-user production run
+
+```bash
+python -m loadtest.seed_loadtest --num 3000       # seed 20% more accounts than target users
+
+locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
+       --users 2500 --spawn-rate 100 --run-time 15m --processes -1 \
+       --headless --csv loadtest/report --html loadtest/report.html
+```
+
+~10% of simulated users go through real `/auth/student/register` signup
+instead of a pre-seeded login (`SignupJourney` — tune with `LT_SIGNUP_WEIGHT`
+/ `LT_LOGIN_WEIGHT`, or set `LT_SIGNUP_WEIGHT=0` to disable). Each signup
+sends a real OTP email — check with your email provider first if 250 extra
+transactional emails in a few minutes is a problem, and see step 4 to clean
+up the accounts it creates afterwards.
+
+**Before running this against production**, note the global rate limiter
+(`RATE_LIMIT`, default `120/minute` per source IP — `app/core/config.py`):
+running from a single VPS, every simulated user shares that VPS's IP, so
+you'll hit 429s almost immediately and the run will mostly measure the rate
+limiter, not the app. Either run Locust from several boxes in distributed
+mode (each gets its own IP — see below), or temporarily raise `RATE_LIMIT`
+in the API's `.env` for the duration of the test and restart it (`pm2
+restart questx-backend`), then set it back afterwards.
 
 ### "Everyone submits at the same second" spike
 
@@ -66,13 +111,14 @@ locust -f loadtest/locustfile.py --worker --master-host <controller-ip> --proces
 
 ## 3. Read the results
 
-Per-step stats (names are prefixed `01 login` … `07 dashboard`):
+Per-step stats (names are prefixed `00 signup` … `07 dashboard`):
 
 | Watch | Healthy | Trouble |
 |---|---|---|
 | `05 submit` p95 | < 300 ms, flat as users climb | climbs with user count → ranking still on the request path |
 | `05 submit` failures | ~0 (400s are fine) | 5xx / timeouts → worker pool exhausted |
-| `01 login` p95 | < 800 ms | spikes hard → bcrypt saturating CPU; add workers / a login cache |
+| `01 login` p95 | < 800 ms | spikes hard → bcrypt saturating CPU; add gunicorn workers |
+| `00 signup` / `01b signup-login` p95 | < 1s | high/failing → registration path (email send, bcrypt hash) saturated |
 | `03 start attempt` p95 | < 200 ms | high → check `quiz_attempts` index / Mongo latency |
 | `06 leaderboard` p95 | < 150 ms | high → add caching for rankings reads |
 | RPS total | scales with users | plateaus while latency rises → found the ceiling |

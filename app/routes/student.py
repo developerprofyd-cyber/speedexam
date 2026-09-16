@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 from typing import Optional
 from uuid import uuid4
@@ -1490,7 +1491,7 @@ async def add_student(user: UserCreate, admin: dict = Depends(get_current_admin)
         "student_id": student_id,
         "name": f"{user.first_name} {user.last_name}".strip(),
         "email": user.email,
-        "password": hash_password(user.password),
+        "password": await asyncio.to_thread(hash_password, user.password),
         "role": "student",
         "student_type": user.student_type,
         "year_group": user.year_group,
