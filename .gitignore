@@ -30,3 +30,8 @@ npm-debug.log*
 .idea/
 *.swp
 
+# Load test output (contains the throwaway test password + per-run reports)
+loadtest/config.json
+loadtest/report*.csv
+loadtest/report*.html
+

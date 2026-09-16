@@ -14,6 +14,7 @@ Every helper is safe to call regardless of state — reads miss, writes/deletes
 are no-ops.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -32,6 +33,16 @@ except Exception:  # pragma: no cover
 _client: "Optional[Any]" = None
 _disabled_until: float = 0.0
 _DISABLE_COOLDOWN_S = float(os.getenv("REDIS_DISABLE_COOLDOWN_S", "20"))
+# Hard backstop, independent of the redis client's own socket_connect_timeout/
+# socket_timeout — observed in production that a silently-dropped-packet style
+# failure (vs. an active refusal) can make the client hang far longer than its
+# configured socket timeouts (28s+ seen against a 2s setting). Every call site
+# below is wrapped in this so one bad request can never stall a whole worker.
+_OP_TIMEOUT_S = float(os.getenv("REDIS_OP_TIMEOUT_S", "2.5"))
+
+
+async def _with_timeout(coro):
+    return await asyncio.wait_for(coro, timeout=_OP_TIMEOUT_S)
 
 
 def disable_cache(reason: str = "") -> None:
@@ -74,9 +85,10 @@ def get_redis():
 
 
 def _on_error(exc: Exception) -> None:
-    # Connection-level problems take Redis out of rotation for a cooldown.
+    # Connection-level problems (including our own hard timeout) take Redis
+    # out of rotation for a cooldown.
     name = type(exc).__name__
-    if "Connection" in name or "Timeout" in name:
+    if isinstance(exc, asyncio.TimeoutError) or "Connection" in name or "Timeout" in name:
         disable_cache(f"{name}")
     else:
         logger.debug("redis op error: %s", exc)
@@ -88,7 +100,7 @@ async def init_cache() -> bool:
     if r is None:
         return False
     try:
-        await r.ping()
+        await _with_timeout(r.ping())
         logger.info("Redis cache: connected (%s)", settings.REDIS_URL)
         return True
     except Exception as exc:
@@ -101,7 +113,7 @@ async def cache_get_json(key: str) -> Optional[Any]:
     if r is None:
         return None
     try:
-        raw = await r.get(key)
+        raw = await _with_timeout(r.get(key))
         return json.loads(raw) if raw is not None else None
     except Exception as exc:
         _on_error(exc)
@@ -113,7 +125,7 @@ async def cache_set_json(key: str, value: Any, ttl: int = 300) -> None:
     if r is None:
         return
     try:
-        await r.set(key, json.dumps(value, default=str), ex=ttl)
+        await _with_timeout(r.set(key, json.dumps(value, default=str), ex=ttl))
     except Exception as exc:
         _on_error(exc)
 
@@ -123,7 +135,7 @@ async def cache_delete(*keys: str) -> None:
     if r is None or not keys:
         return
     try:
-        await r.delete(*keys)
+        await _with_timeout(r.delete(*keys))
     except Exception as exc:
         _on_error(exc)
 
@@ -134,8 +146,10 @@ async def cache_delete_prefix(prefix: str) -> None:
     if r is None:
         return
     try:
-        async for key in r.scan_iter(match=f"{prefix}*", count=500):
-            await r.delete(key)
+        async def _sweep():
+            async for key in r.scan_iter(match=f"{prefix}*", count=500):
+                await r.delete(key)
+        await _with_timeout(_sweep())
     except Exception as exc:
         _on_error(exc)
 
@@ -145,7 +159,7 @@ async def redis_ping() -> bool:
     if r is None:
         return False
     try:
-        return bool(await r.ping())
+        return bool(await _with_timeout(r.ping()))
     except Exception as exc:
         _on_error(exc)
         return False

@@ -34,9 +34,17 @@ def _serialize(doc: dict) -> dict:
 async def _get_scope_rankings(
     quiz_id: str,
     scope_type: str,
-    scope_value: str | None = None
+    scope_value: str | None = None,
+    limit: int | None = None,
 ) -> list:
-    cache_key = f"rank:{quiz_id}:{scope_type}:{scope_value or ''}"
+    """
+    limit=None returns everything (needed by the admin results page for its
+    full searchable table / CSV export). Anything calling this just to show a
+    student their own rank should use GET /rankings/student/{student_id}
+    instead — an indexed point-lookup — rather than pass a limit here and
+    scan for one entry.
+    """
+    cache_key = f"rank:{quiz_id}:{scope_type}:{scope_value or ''}:{limit or 'all'}"
     cached = await cache_get_json(cache_key)
     if cached is not None:
         return cached
@@ -45,8 +53,12 @@ async def _get_scope_rankings(
     if scope_value:
         query["scope_value"] = scope_value
 
+    cursor = db.rankings.find(query).sort("position", 1)
+    if limit:
+        cursor = cursor.limit(limit)
+
     results = []
-    async for doc in db.rankings.find(query).sort("position", 1):
+    async for doc in cursor:
         results.append(_serialize(doc))
 
     await cache_set_json(cache_key, results, ttl=60)
@@ -55,55 +67,70 @@ async def _get_scope_rankings(
 
 # ─── Per-Quiz Rankings ────────────────────────────────────────────────────────
 
+_LimitQuery = Query(None, ge=1, le=5000, description="Cap the result count; omit for everything (admin export/table use).")
+
+
 @router.get("/{quiz_id}/global")
-async def global_rankings(quiz_id: str, is_admin: bool = Depends(viewer_is_admin)):
+async def global_rankings(
+    quiz_id: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """All students ranked globally for this quiz."""
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "global")
+    return await _get_scope_rankings(quiz_id, "global", limit=limit)
 
 
 @router.get("/{quiz_id}/country/{country}")
-async def country_rankings(quiz_id: str, country: str, is_admin: bool = Depends(viewer_is_admin)):
+async def country_rankings(
+    quiz_id: str, country: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """Rankings within a specific country for this quiz."""
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "country", country)
+    return await _get_scope_rankings(quiz_id, "country", country, limit=limit)
 
 
 @router.get("/{quiz_id}/state/{state}")
-async def state_rankings(quiz_id: str, state: str, is_admin: bool = Depends(viewer_is_admin)):
+async def state_rankings(
+    quiz_id: str, state: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """Rankings within a specific state/province for this quiz."""
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "state", state)
+    return await _get_scope_rankings(quiz_id, "state", state, limit=limit)
 
 
 @router.get("/{quiz_id}/school/{org_id}")
-async def school_rankings(quiz_id: str, org_id: str, is_admin: bool = Depends(viewer_is_admin)):
+async def school_rankings(
+    quiz_id: str, org_id: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """Rankings within a specific school/organization for this quiz."""
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "school", org_id)
+    return await _get_scope_rankings(quiz_id, "school", org_id, limit=limit)
 
 
 @router.get("/{quiz_id}/year-group/{year_group}")
-async def year_group_rankings(quiz_id: str, year_group: str, is_admin: bool = Depends(viewer_is_admin)):
+async def year_group_rankings(
+    quiz_id: str, year_group: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """Rankings within a specific year group/grade for this quiz."""
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "year_group", year_group)
+    return await _get_scope_rankings(quiz_id, "year_group", year_group, limit=limit)
 
 
 @router.get("/{quiz_id}")
-async def quiz_leaderboard(quiz_id: str, is_admin: bool = Depends(viewer_is_admin)):
+async def quiz_leaderboard(
+    quiz_id: str, is_admin: bool = Depends(viewer_is_admin), limit: int | None = _LimitQuery
+):
     """
     Default leaderboard for a quiz — returns global scope.
     Kept for backwards compatibility with existing frontend calls.
     """
     if await _rankings_hidden(quiz_id, is_admin):
         return []
-    return await _get_scope_rankings(quiz_id, "global")
+    return await _get_scope_rankings(quiz_id, "global", limit=limit)
 
 
 # ─── Global Leaderboard (across all quizzes) ──────────────────────────────────

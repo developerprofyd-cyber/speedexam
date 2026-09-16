@@ -67,7 +67,14 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      {"name": "quiz_id_1_student_id_1_status_1"}),
 
     # ── rankings ─────────────────────────────────────────────────────────────
-    # _get_scope_rankings: find({"quiz_id": .., "scope_type": .., "scope_value": ..}).
+    # _get_scope_rankings: find({"quiz_id": .., "scope_type": .., "scope_value": ..})
+    # .sort("position", 1)[.limit(n)] — includes position so the sort (and any
+    # limit) is index-backed instead of an in-memory sort of the whole scope.
+    # Supersedes the older 3-field index below, which is now a redundant
+    # prefix of this one but is left in place rather than dropped here.
+    ("rankings",
+     [("quiz_id", ASCENDING), ("scope_type", ASCENDING), ("scope_value", ASCENDING), ("position", ASCENDING)],
+     {"name": "quiz_id_1_scope_type_1_scope_value_1_position_1"}),
     ("rankings",
      [("quiz_id", ASCENDING), ("scope_type", ASCENDING), ("scope_value", ASCENDING)],
      {"name": "quiz_id_1_scope_type_1_scope_value_1"}),
