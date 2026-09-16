@@ -1,6 +1,5 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -101,8 +100,13 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Rate limiting
 app.add_middleware(SlowAPIMiddleware)
 
-# GZip compression for large responses (threshold: 1 KB)
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+# Response compression is handled by nginx (see deploy/nginx.conf.example),
+# NOT here. GZipMiddleware compresses synchronously, inline, on the same
+# event loop thread gunicorn's worker-timeout heartbeat depends on — under
+# high concurrency (thousands of leaderboard/dashboard reads per second) that
+# was stalling the whole worker, not just the request being compressed, and
+# showed up as gunicorn CRITICAL WORKER TIMEOUT / SIGABRT under load testing.
+# nginx's gzip module is C-based and doesn't touch the app's event loop.
 
 
 # Security headers — injected on every response

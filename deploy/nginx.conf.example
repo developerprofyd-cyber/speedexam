@@ -28,6 +28,14 @@ server {
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header Host $host;
 
+    # Compression happens here, not in the app (GZipMiddleware was removed —
+    # it compressed synchronously on the app's event loop thread, which
+    # stalled whole gunicorn workers under concurrent load).
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types application/json application/javascript text/css text/plain;
+
     location / {
         proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;

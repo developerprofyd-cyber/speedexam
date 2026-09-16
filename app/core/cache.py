@@ -4,9 +4,11 @@ Thin async Redis cache with graceful degradation.
 Behaviour:
   * REDIS_URL blank            -> disabled, no client is ever created.
   * REDIS_URL set + reachable  -> caching, shared rate-limit store, shared lock.
-  * REDIS_URL set + unreachable-> disabled after the first failure (circuit
-    breaker), so requests never hang waiting on a dead Redis. `init_cache()`
-    at startup does this check up front.
+  * REDIS_URL set + unreachable-> disabled for a cooldown window (circuit
+    breaker), so requests never hang waiting on a dead Redis, then retried —
+    a transient blip during a traffic spike (e.g. a load test) must not
+    disable caching for the rest of that worker process's life. `init_cache()`
+    at startup does an initial check up front.
 
 Every helper is safe to call regardless of state — reads miss, writes/deletes
 are no-ops.
@@ -14,6 +16,8 @@ are no-ops.
 
 import json
 import logging
+import os
+import time
 from typing import Any, Optional
 
 from app.core.config import settings
@@ -26,20 +30,23 @@ except Exception:  # pragma: no cover
     aioredis = None  # type: ignore
 
 _client: "Optional[Any]" = None
-_disabled = False
+_disabled_until: float = 0.0
+_DISABLE_COOLDOWN_S = float(os.getenv("REDIS_DISABLE_COOLDOWN_S", "20"))
 
 
 def disable_cache(reason: str = "") -> None:
-    global _disabled
-    if not _disabled:
-        _disabled = True
-        logger.warning("Redis cache disabled%s", f": {reason}" if reason else "")
+    global _client, _disabled_until
+    _disabled_until = time.monotonic() + _DISABLE_COOLDOWN_S
+    _client = None  # drop the pool too — a saturated pool doesn't heal itself
+    logger.warning(
+        "Redis cache disabled for %ss%s", _DISABLE_COOLDOWN_S, f": {reason}" if reason else ""
+    )
 
 
 def get_redis():
     """Return a shared async Redis client, or None if unavailable/disabled."""
     global _client
-    if _disabled:
+    if _disabled_until and time.monotonic() < _disabled_until:
         return None
     if _client is not None:
         return _client
@@ -58,6 +65,7 @@ def get_redis():
             socket_timeout=2,
             retry_on_timeout=False,
             health_check_interval=30,
+            max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "100")),
         )
         return _client
     except Exception as exc:  # pragma: no cover
@@ -66,7 +74,7 @@ def get_redis():
 
 
 def _on_error(exc: Exception) -> None:
-    # Connection-level problems take Redis out of rotation for good.
+    # Connection-level problems take Redis out of rotation for a cooldown.
     name = type(exc).__name__
     if "Connection" in name or "Timeout" in name:
         disable_cache(f"{name}")
