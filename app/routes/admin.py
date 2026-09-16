@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.cache import cache_get_json, cache_set_json
 from app.core.security import get_current_admin
@@ -176,6 +176,58 @@ async def list_organizations(search: str | None = Query(None)):
             "licensed_count": licensed_count,
         })
     return out
+
+
+@router.delete("/organizations/{org_id}")
+async def delete_organization(org_id: str):
+    """
+    Permanently remove an organization and its roster — mirrors the solo
+    student delete: blocked once any of its students has quiz results, so
+    graded history is never silently lost.
+    """
+    if not ObjectId.is_valid(org_id):
+        raise HTTPException(status_code=404, detail="Organization not found")
+    org = await db.organizations.find_one({"_id": ObjectId(org_id)})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    student_ids = [
+        s["student_id"]
+        async for s in db.users.find(
+            {"role": "student", "organization_id": org_id}, {"student_id": 1}
+        )
+    ]
+
+    if student_ids:
+        has_result = await db.submissions.find_one({"student_id": {"$in": student_ids}})
+        if has_result:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This organization has students with quiz results and can no "
+                    "longer be deleted. Remove those students individually first."
+                ),
+            )
+
+    await db.organizations.delete_one({"_id": ObjectId(org_id)})
+
+    if student_ids:
+        await db.users.delete_many({"organization_id": org_id, "role": "student"})
+        await db.quiz_attempts.delete_many({"student_id": {"$in": student_ids}})
+        await db.groups.update_many({}, {"$pull": {"student_ids": {"$in": student_ids}}})
+        await db.quiz_assignments.update_many(
+            {"target_type": "individual"},
+            {"$pull": {"target_ids": {"$in": student_ids}}},
+        )
+
+    await db.quiz_assignments.update_many(
+        {"target_type": "organization"},
+        {"$pull": {"target_ids": org_id}},
+    )
+    await db.org_quiz_schedules.delete_many({"organization_id": org_id})
+    await db.payments.delete_many({"payer_type": "organization", "payer_id": org_id})
+
+    return {"message": "Organization deleted"}
 
 
 @router.get("/organizations/{org_id}/schedules")
