@@ -1376,9 +1376,15 @@ async def set_student_schedule(
 
     close = _schedule_close(quiz, start)
     # Stored as ISO strings to match org schedules and quiz.access_opens, so the
-    # string comparisons in get_quiz keep working.
-    start_iso = start.isoformat()
-    close_iso = close.isoformat()
+    # string comparisons in get_quiz keep working. `start`/`close` are naive
+    # datetimes holding UTC wall-clock numbers (tzinfo was stripped above only
+    # to make them comparable to datetime.utcnow()) — tag the serialized
+    # string with "Z" so the frontend's `new Date(...)` parses it as the UTC
+    # instant it actually is, instead of silently reinterpreting it as the
+    # viewer's own local time (which shifted the displayed/enforced time by
+    # the viewer's UTC offset).
+    start_iso = start.isoformat() + "Z"
+    close_iso = close.isoformat() + "Z"
     await db.student_quiz_schedules.update_one(
         {"student_id": student_id, "quiz_id": payload.quiz_id},
         {
