@@ -174,6 +174,16 @@ async def list_organizations(search: str | None = Query(None)):
             "seats_total": int(org.get("seats_total", 0) or 0),
             "student_count": student_count,
             "licensed_count": licensed_count,
+            # Everything the organization entered at registration.
+            "school_email": org.get("school_email"),
+            "school_phone": org.get("school_phone"),
+            "coordinator_name": org.get("coordinator_name"),
+            "coordinator_email": org.get("coordinator_email"),
+            "coordinator_phone": org.get("coordinator_phone"),
+            "country": org.get("country"),
+            "state": org.get("state"),
+            "city": org.get("city"),
+            "address": org.get("address"),
         })
     return out
 

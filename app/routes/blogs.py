@@ -64,7 +64,13 @@ def _bearer_token(request: Request) -> str | None:
 
 
 def _iso(value) -> str | None:
-    return value.isoformat() if isinstance(value, datetime) else value
+    if not isinstance(value, datetime):
+        return value
+    # Motor returns naive datetimes (no tz_aware client), but everything is
+    # stored in UTC, so a missing tzinfo means UTC, not "unspecified".
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
 
 
 def _base_fields(blog: dict) -> dict:
