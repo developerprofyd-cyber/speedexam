@@ -234,13 +234,30 @@ async def enforce_quiz_access(quiz: dict, student: dict) -> None:
             "student_id": student.get("student_id"),
             "quiz_id": str(quiz["_id"]),
         })
-        opens_at = sched.get("opens_at") if sched else None
-        if isinstance(opens_at, str):
-            try:
-                opens_at = datetime.fromisoformat(opens_at.replace("Z", ""))
-            except ValueError:
-                opens_at = None
-        if opens_at and datetime.utcnow() < opens_at:
+        if not sched:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "not_scheduled",
+                    "message": (
+                        "You need to schedule this quiz before you can take it. "
+                        "Pick a start time from your dashboard."
+                    ),
+                },
+            )
+
+        def _parse(v):
+            if isinstance(v, str):
+                try:
+                    return datetime.fromisoformat(v.replace("Z", ""))
+                except ValueError:
+                    return None
+            return v
+
+        opens_at = _parse(sched.get("opens_at"))
+        closes_at = _parse(sched.get("closes_at"))
+        now = datetime.utcnow()
+        if opens_at and now < opens_at:
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -248,6 +265,16 @@ async def enforce_quiz_access(quiz: dict, student: dict) -> None:
                     "message": (
                         f"You scheduled this quiz for {opens_at.isoformat()}. "
                         "Come back then."
+                    ),
+                },
+            )
+        if closes_at and now > closes_at:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "schedule_expired",
+                    "message": (
+                        "Your scheduled window for this quiz has closed."
                     ),
                 },
             )

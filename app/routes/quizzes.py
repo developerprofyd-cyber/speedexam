@@ -293,6 +293,17 @@ async def get_quiz(
                     },
                 )
             s_window = await student_window(quiz["_id"], student_id)
+            if not s_window:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "not_scheduled",
+                        "message": (
+                            "You need to schedule this quiz before you can take it. "
+                            "Pick a start time from your dashboard."
+                        ),
+                    },
+                )
             quiz = overlay_student_window(quiz, s_window)
 
         opens_at = quiz.get("access_opens")
