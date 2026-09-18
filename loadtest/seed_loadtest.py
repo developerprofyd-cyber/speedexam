@@ -20,8 +20,10 @@ import argparse
 import asyncio
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+
+from pymongo import UpdateOne
 
 from app.core.security import hash_password
 from app.database.mongodb import db
@@ -136,6 +138,33 @@ async def seed(num_students: int, num_questions: int, password: str,
         batch = to_insert[j:j + 1000]
         await db.users.insert_many(batch, ordered=False)
         print(f"inserted {j + len(batch)}/{len(to_insert)} new students")
+
+    # ── Self-scheduled access ───────────────────────────────────────────────
+    # Solo students must book a start window for a quiz before enforce_quiz_access
+    # (app/services/quiz_schedule.py) lets them view or start it — without this,
+    # every seeded student gets 403 "not_scheduled" on get_quiz/start_attempt.
+    # Book one far enough in the past/future to cover the whole load test.
+    opens_iso = (now - timedelta(days=1)).isoformat() + "Z"
+    closes_iso = (now + timedelta(days=365)).isoformat() + "Z"
+    schedule_ops = [
+        UpdateOne(
+            {"student_id": f"loadtest-{i}", "quiz_id": quiz_id},
+            {
+                "$set": {
+                    "student_id": f"loadtest-{i}", "quiz_id": quiz_id,
+                    "opens_at": opens_iso, "closes_at": closes_iso,
+                    "updated_at": now,
+                },
+                "$setOnInsert": {"created_at": now},
+            },
+            upsert=True,
+        )
+        for i in range(num_students)
+    ]
+    for j in range(0, len(schedule_ops), 1000):
+        batch = schedule_ops[j:j + 1000]
+        await db.student_quiz_schedules.bulk_write(batch, ordered=False)
+        print(f"scheduled {j + len(batch)}/{len(schedule_ops)} students")
 
     # ── config.json ─────────────────────────────────────────────────────────
     CONFIG_PATH.write_text(json.dumps({

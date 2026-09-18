@@ -39,6 +39,7 @@ LT_THINK_MIN=0 LT_THINK_MAX=1, or LT_SHAPE=staged.
 A concise p50/p95/p99 + RPS + failure summary is printed when the run ends.
 """
 
+import itertools
 import json
 import os
 import random
@@ -115,6 +116,18 @@ def _on_stop(environment, **_kw):
     print("=" * 96 + "\n")
 
 
+# Each simulated user gets a unique account index (round-robin) instead of a
+# random one — with hundreds of concurrent users drawing from a pool only
+# ~20% larger, `random.randint` collides constantly (birthday paradox: ~200
+# collisions at 500 users / 600 accounts). Two simulated users sharing one
+# account race the same server-side attempt, and the loser's next autosave
+# gets a spurious 400 "Cannot update a completed attempt". A single
+# itertools.count is safe here because gevent only switches greenlets on I/O,
+# never mid-statement — but it's per-process, so distributed (--worker) runs
+# still need non-overlapping ranges per worker.
+_student_index = itertools.count()
+
+
 class QuizJourney(TaskSet):
     """A single student's lifecycle, driven as a small state machine."""
 
@@ -136,7 +149,7 @@ class QuizJourney(TaskSet):
 
     # ── phases ─────────────────────────────────────────────────────────────
     def _phase_login(self):
-        i = random.randint(0, NUM_STUDENTS - 1)
+        i = next(_student_index) % NUM_STUDENTS
         email = EMAIL_PATTERN.format(i=i)
         with self.client.post(
             "/auth/student/login",
@@ -307,22 +320,25 @@ _SPIKE = int(_S.get("LT_STAGE_SPIKE", "60"))   # seconds of extra push
 _DRAIN = int(_S.get("LT_STAGE_DRAIN", "30"))
 
 
-class StagedShape(LoadTestShape):
-    """Deterministic ramp/hold/spike/drain so runs are comparable over time."""
+if _S.get("LT_SHAPE") == "staged":
+    # Locust auto-detects any LoadTestShape subclass in the file and switches
+    # the whole run into shape-test mode (ignoring --users/--spawn-rate/
+    # --run-time) regardless of what tick() returns — so this class must not
+    # exist at all unless LT_SHAPE=staged was actually requested.
+    class StagedShape(LoadTestShape):
+        """Deterministic ramp/hold/spike/drain so runs are comparable over time."""
 
-    use_common_options = False
+        use_common_options = False
 
-    def tick(self):
-        if _S.get("LT_SHAPE") != "staged":
+        def tick(self):
+            t = self.get_run_time()
+            if t < _RAMP:
+                users = int(_PEAK * t / _RAMP)
+                return (max(users, 1), max(int(_PEAK / _RAMP) + 1, 10))
+            if t < _RAMP + _HOLD:
+                return (_PEAK, 20)
+            if t < _RAMP + _HOLD + _SPIKE:
+                return (int(_PEAK * 1.5), 200)   # everyone-submits-now push
+            if t < _RAMP + _HOLD + _SPIKE + _DRAIN:
+                return (int(_PEAK * 0.3), 50)
             return None
-        t = self.get_run_time()
-        if t < _RAMP:
-            users = int(_PEAK * t / _RAMP)
-            return (max(users, 1), max(int(_PEAK / _RAMP) + 1, 10))
-        if t < _RAMP + _HOLD:
-            return (_PEAK, 20)
-        if t < _RAMP + _HOLD + _SPIKE:
-            return (int(_PEAK * 1.5), 200)   # everyone-submits-now push
-        if t < _RAMP + _HOLD + _SPIKE + _DRAIN:
-            return (int(_PEAK * 0.3), 50)
-        return None

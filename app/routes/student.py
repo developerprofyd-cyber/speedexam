@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Optional
 from uuid import uuid4
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from app.database.mongodb import db
 from bson import ObjectId
@@ -18,6 +18,7 @@ from app.core.security import (
     hash_password,
     viewer_is_admin,
 )
+from app.core.storage import upload_file_to_storage
 from app.core.schooling import (
     normalize_country,
     normalize_school_level,
@@ -639,13 +640,15 @@ async def activate_student(student_id: str, admin: dict = Depends(get_current_ad
 @router.put("/{student_id}/payment")
 async def set_student_payment(
     student_id: str,
-    paid: bool = Query(..., description="true = grant paid access, false = revoke"),
+    paid: bool = Query(..., description="Must be false — revokes access. Granting access requires a receipt."),
     admin: dict = Depends(get_current_admin),
 ):
     """
-    Admin manually marks a SOLO student's Quest X access as paid (e.g. they
-    paid offline / by transfer instead of Stripe), or revokes that access.
-    Organization students are covered by their school's licences, not this.
+    Admin manually revokes a SOLO student's Quest X access. Organization
+    students are covered by their school's licences, not this.
+
+    Granting access no longer happens here: it requires proof of the offline
+    payment first, via POST /{student_id}/payment/receipt.
     """
     student = await db.users.find_one({"student_id": student_id, "role": "student"})
     if not student:
@@ -656,27 +659,107 @@ async def set_student_payment(
             detail="This student belongs to an organization — manage their access from the school's licences.",
         )
 
-    now = datetime.utcnow()
     if paid:
-        await db.users.update_one(
-            {"student_id": student_id},
-            {"$set": {
-                "subscription_status": "active",
-                "subscription_activated_at": now,
-                "subscription_source": "manual_admin",
-                "subscription_activated_by": admin.get("email") or admin.get("id"),
-            }},
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A payment receipt is required to grant access. "
+                "Upload one via POST /students/{student_id}/payment/receipt."
+            ),
         )
-        return {"message": "Access activated manually.", "paid": True}
 
     await db.users.update_one(
         {"student_id": student_id},
         {
             "$set": {"subscription_status": "inactive"},
-            "$unset": {"subscription_source": "", "subscription_activated_at": ""},
+            "$unset": {
+                "subscription_source": "",
+                "subscription_activated_at": "",
+                "last_receipt_url": "",
+                "last_receipt_id": "",
+            },
         },
     )
     return {"message": "Access revoked.", "paid": False}
+
+
+@router.post("/{student_id}/payment/receipt")
+async def submit_payment_receipt(
+    student_id: str,
+    file: UploadFile = File(..., description="Photo or PDF of the payment receipt / transfer slip"),
+    note: Optional[str] = Form(None, description="e.g. bank reference, cash collected by, etc."),
+    amount: Optional[float] = Form(None, description="Amount paid, if known"),
+    admin: dict = Depends(get_current_admin),
+):
+    """
+    Admin uploads proof of an offline payment (bank transfer slip, cash
+    receipt, etc.) for a SOLO student and, once it's stored, grants them
+    Quest X access in the same step. This is the only way to grant manual
+    access now — it keeps an auditable record of what was actually paid,
+    instead of a bare status flip.
+    """
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
+    if student.get("organization_id"):
+        raise HTTPException(
+            status_code=400,
+            detail="This student belongs to an organization — manage their access from the school's licences.",
+        )
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Receipt filename is required")
+
+    content_type = file.content_type or ""
+    if not (content_type.startswith("image/") or content_type == "application/pdf"):
+        raise HTTPException(status_code=400, detail="Receipt must be an image or a PDF")
+
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Receipt file is empty")
+
+    try:
+        receipt_url = upload_file_to_storage(file_bytes, file.filename, content_type, folder="receipts")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    now = datetime.utcnow()
+    admin_identity = admin.get("email") or admin.get("id")
+
+    receipt = await db.payments.insert_one({
+        "payer_type": "student",
+        "payer_id": str(student["_id"]),
+        "student_id": student_id,
+        "email": student.get("email"),
+        "purchase_type": "manual_receipt",
+        "status": "paid",
+        "amount": amount,
+        "currency": "USD",
+        "note": note,
+        "receipt_url": receipt_url,
+        "uploaded_by": admin_identity,
+        "created_at": now,
+        "paid_at": now,
+    })
+
+    await db.users.update_one(
+        {"student_id": student_id},
+        {"$set": {
+            "subscription_status": "active",
+            "subscription_activated_at": now,
+            "subscription_source": "manual_admin",
+            "subscription_activated_by": admin_identity,
+            "last_receipt_url": receipt_url,
+            "last_receipt_id": str(receipt.inserted_id),
+        }},
+    )
+
+    return {
+        "message": "Receipt recorded and access activated.",
+        "paid": True,
+        "receipt_url": receipt_url,
+        "receipt_id": str(receipt.inserted_id),
+    }
 
 
 @router.get("/dashboard/{student_id}")
@@ -1376,15 +1459,17 @@ async def set_student_schedule(
 
     close = _schedule_close(quiz, start)
     # Stored as ISO strings to match org schedules and quiz.access_opens, so the
-    # string comparisons in get_quiz keep working. `start`/`close` are naive
-    # datetimes holding UTC wall-clock numbers (tzinfo was stripped above only
-    # to make them comparable to datetime.utcnow()) — tag the serialized
-    # string with "Z" so the frontend's `new Date(...)` parses it as the UTC
-    # instant it actually is, instead of silently reinterpreting it as the
-    # viewer's own local time (which shifted the displayed/enforced time by
-    # the viewer's UTC offset).
-    start_iso = start.isoformat() + "Z"
-    close_iso = close.isoformat() + "Z"
+    # string comparisons in get_quiz keep working. `start`/`close` hold the
+    # exact wall-clock numbers the student's browser sent (their own local
+    # time, never converted to real UTC) — do NOT tag them with "Z". A "Z"
+    # falsely claims these are UTC instants, so the frontend's `new Date(...)`
+    # (which correctly parses "Z" as UTC) shifts the displayed/re-edited time
+    # by the viewer's UTC offset on top of numbers that are already local,
+    # producing a compounding drift on every reschedule. Org scheduling
+    # (organization/schedule/page.tsx) deliberately keeps these values
+    # untagged for the same reason — keep this path consistent with it.
+    start_iso = start.isoformat()
+    close_iso = close.isoformat()
     await db.student_quiz_schedules.update_one(
         {"student_id": student_id, "quiz_id": payload.quiz_id},
         {

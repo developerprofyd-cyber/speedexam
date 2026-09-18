@@ -88,6 +88,39 @@ mode (each gets its own IP — see below), or temporarily raise `RATE_LIMIT`
 in the API's `.env` for the duration of the test and restart it (`pm2
 restart questx-backend`), then set it back afterwards.
 
+### 500-user run (single machine)
+
+Comfortably fits on one box — no distributed mode needed.
+
+```bash
+python -m loadtest.seed_loadtest --num 600 --password '<test-password>'   # seed 20% more accounts than target users
+
+locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
+       --users 500 --spawn-rate 50 --run-time 10m --processes -1 \
+       --headless --csv loadtest/report --html loadtest/report.html
+```
+
+**Windows PowerShell** (`\` line continuation is bash-only — PowerShell needs
+a backtick `` ` `` or one line):
+
+```powershell
+$env:LOADTEST_PASSWORD = "<test-password>"
+python -m loadtest.seed_loadtest --num 600
+
+locust -f loadtest/locustfile.py --host https://api.questxquiz.com `
+       --users 500 --spawn-rate 50 --run-time 10m `
+       --headless --csv loadtest/report --html loadtest/report.html
+```
+
+`--processes -1` (multi-core) isn't supported by Locust on native Windows —
+only under WSL. A single Python process is gevent-based and I/O-bound, so it
+handles 500 users fine; if you need multi-core on Windows, run this inside
+WSL instead.
+
+Same rate-limiter caveat as above applies: from a single machine, all 500
+simulated users share one source IP, so raise `RATE_LIMIT` in the API's
+`.env` (or run distributed) or you'll mostly measure 429s.
+
 ### "Everyone submits at the same second" spike
 
 ```bash
