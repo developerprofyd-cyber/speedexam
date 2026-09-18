@@ -73,6 +73,13 @@ class Settings(BaseSettings):
 
     FRONTEND_URL: str = "http://localhost:3000"
 
+    # ── API docs auth (production only) ──────────────────────────────────────────
+    # /docs, /redoc and /openapi.json are open in development. In production they
+    # require HTTP Basic Auth using these credentials. If DOCS_PASSWORD is unset
+    # in production, the routes 404 instead of falling back to no auth.
+    DOCS_USERNAME: str = "admin"
+    DOCS_PASSWORD: Optional[str] = None
+
     class Config:
         env_file = ".env"
         # Allow Resend_API_KEY from .env to map to RESEND_API_KEY

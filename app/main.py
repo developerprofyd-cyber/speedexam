@@ -1,6 +1,11 @@
-from fastapi import FastAPI, Request
+import secrets
+
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -80,10 +85,48 @@ app = FastAPI(
     title="QuestX API",
     version="1.0.0",
     description="Backend API for the QuestX quiz platform.",
-    # Disable interactive docs in production to reduce attack surface
-    docs_url=None if settings.ENVIRONMENT == "production" else "/docs",
-    redoc_url=None if settings.ENVIRONMENT == "production" else "/redoc",
+    # Built-in docs/openapi routes are always disabled; /docs, /redoc and
+    # /openapi.json are re-registered manually below, gated by _require_docs_auth
+    # so production access needs HTTP Basic Auth instead of being wide open.
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
 )
+
+_docs_auth = HTTPBasic()
+
+
+def _require_docs_auth(credentials: HTTPBasicCredentials = Depends(_docs_auth)) -> None:
+    """No-op in development. In production, requires HTTP Basic Auth matching
+    DOCS_USERNAME/DOCS_PASSWORD. If DOCS_PASSWORD isn't set, docs 404 instead
+    of silently becoming public."""
+    if settings.ENVIRONMENT != "production":
+        return
+    if not settings.DOCS_PASSWORD:
+        raise HTTPException(status_code=404)
+    valid_username = secrets.compare_digest(credentials.username, settings.DOCS_USERNAME)
+    valid_password = secrets.compare_digest(credentials.password, settings.DOCS_PASSWORD)
+    if not (valid_username and valid_password):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+
+@app.get("/openapi.json", include_in_schema=False)
+async def _openapi_json(_: None = Depends(_require_docs_auth)):
+    return get_openapi(title=app.title, version=app.version, description=app.description, routes=app.routes)
+
+
+@app.get("/docs", include_in_schema=False)
+async def _swagger_docs(_: None = Depends(_require_docs_auth)):
+    return get_swagger_ui_html(openapi_url="/openapi.json", title=f"{app.title} - Docs")
+
+
+@app.get("/redoc", include_in_schema=False)
+async def _redoc_docs(_: None = Depends(_require_docs_auth)):
+    return get_redoc_html(openapi_url="/openapi.json", title=f"{app.title} - ReDoc")
 
 # Attach rate limiter state and its built-in 429 handler
 app.state.limiter = limiter
