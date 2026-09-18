@@ -70,7 +70,9 @@ def _iso(value) -> str | None:
     # stored in UTC, so a missing tzinfo means UTC, not "unspecified".
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
-    return value.isoformat()
+    # Microsecond precision makes Google's sitemap parser reject <lastmod> as
+    # an "Invalid date" (it expects W3C-DTF, not 6 fractional digits).
+    return value.replace(microsecond=0).isoformat()
 
 
 def _base_fields(blog: dict) -> dict:
