@@ -199,8 +199,11 @@ async def get_unpaid_students(
     Return students who do not have an active subscription.
     Paginated: { count (total matching), students, skip, limit }.
     """
+    # Organization students are covered by their school's licences, never a
+    # personal subscription — they don't belong here.
     unpaid_filter = {
         "role": "student",
+        "organization_id": {"$in": [None, ""]},
         "subscription_status": {"$ne": "active"},
     }
     total = await db.users.count_documents(unpaid_filter)
@@ -236,8 +239,11 @@ async def send_unpaid_student_reminders(admin: dict = Depends(get_current_admin)
     """
     Send reminder emails to students whose subscription is not active.
     """
+    # Organization students are covered by their school's licences, never a
+    # personal subscription — they don't belong here.
     unpaid_filter = {
         "role": "student",
+        "organization_id": {"$in": [None, ""]},
         "subscription_status": {"$ne": "active"},
     }
     unpaid_students = await db.users.find(unpaid_filter).to_list(length=None)

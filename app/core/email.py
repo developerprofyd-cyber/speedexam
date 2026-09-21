@@ -141,18 +141,38 @@ def send_student_welcome_email(
     return send_email(to_email, "You've been added to QuestX", _shell("Welcome to QuestX", inner))
 
 
+def _fmt_in_zone(dt_utc, tz_name: str | None) -> str:
+    """Naive-UTC datetime -> "Mon 12 Oct 2026, 1:07 PM (Asia/Karachi)"."""
+    from datetime import timezone as _tz
+    from zoneinfo import ZoneInfo
+
+    aware = dt_utc.replace(tzinfo=_tz.utc)
+    label = "UTC"
+    if tz_name:
+        try:
+            aware = aware.astimezone(ZoneInfo(tz_name))
+            label = tz_name
+        except Exception:
+            pass
+    return aware.strftime("%a %d %b %Y, %I:%M %p").replace(", 0", ", ") + f" ({label})"
+
+
 def send_quiz_schedule_email(
     to_email: str,
     student_name: str,
     quiz_title: str,
-    opens_at: str,
-    closes_at: str | None = None,
+    opens_at,
+    closes_at=None,
     organization_name: str | None = None,
+    tz_name: str | None = None,
 ):
-    """Sent to a student when their organization schedules a quiz window."""
-    when = f"<p><strong>Opens:</strong> {opens_at}</p>"
+    """Sent to a student when their organization schedules a quiz.
+
+    `opens_at` / `closes_at` are naive-UTC datetimes.
+    """
+    when = f"<p><strong>Opens:</strong> {_fmt_in_zone(opens_at, tz_name)}</p>"
     if closes_at:
-        when += f"<p><strong>Closes:</strong> {closes_at}</p>"
+        when += f"<p><strong>Closes:</strong> {_fmt_in_zone(closes_at, tz_name)}</p>"
     by = f" by {organization_name}" if organization_name else ""
     inner = f"""
         <p>Hi <strong>{student_name or 'there'}</strong>,</p>

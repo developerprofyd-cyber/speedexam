@@ -15,6 +15,9 @@ from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizS
 from app.services.scoring import is_correct_answer
 from app.services.student_accounts import create_pending_student, official_name
 from app.services.results_visibility import results_visible
+from app.services.quiz_schedule import (
+    org_students_by_quiz, org_students_for_quiz, parse_utc, utc_iso,
+)
 
 # PDF / Excel imports (already used in student.py)
 from reportlab.lib import colors
@@ -507,24 +510,34 @@ async def org_list_quiz_schedules(org: dict = Depends(get_current_org)):
         async for s in db.org_quiz_schedules.find({"organization_id": org_id})
     }
 
-    out = []
+    quizzes = []
     for qid in quiz_ids:
         if not ObjectId.is_valid(qid):
             continue
         quiz = await db.quizzes.find_one(
             {"_id": ObjectId(qid)},
-            {"title": 1, "access_opens": 1, "access_closes": 1, "timer_mode": 1, "timer_value": 1},
+            {"title": 1, "level": 1, "access_opens": 1, "access_closes": 1,
+             "timer_mode": 1, "timer_value": 1},
         )
-        if not quiz:
-            continue
+        if quiz:
+            quizzes.append(quiz)
+
+    # A level-specific quiz released to the whole school only reaches that
+    # level's students — show the org that before it hits "release".
+    reach = await org_students_by_quiz(org_id, quizzes)
+
+    out = []
+    for quiz in quizzes:
+        qid = str(quiz["_id"])
         sch = schedules.get(qid)
         out.append({
             "quiz_id": qid,
             "quiz_title": quiz.get("title"),
+            "quiz_level": quiz.get("level"),
+            "eligible_students": len(reach.get(qid, [])),
             "default_opens_at": quiz.get("access_opens"),
             "default_closes_at": quiz.get("access_closes"),
-            "scheduled_opens_at": sch.get("opens_at") if sch else None,
-            "scheduled_closes_at": sch.get("closes_at") if sch else None,
+            "scheduled_opens_at": utc_iso(sch.get("opens_at")) if sch else None,
             "is_scheduled": bool(sch),
             # True → students can't see this quiz until the org schedules it.
             "needs_release": qid in org_targeted and not sch,
@@ -553,28 +566,23 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
             detail="This quiz is not assigned to your students.",
         )
 
-    if payload.closes_at and payload.closes_at <= payload.opens_at:
-        raise HTTPException(status_code=400, detail="Close time must be after open time")
+    opens = parse_utc(payload.opens_at)
+    if not opens:
+        raise HTTPException(status_code=400, detail="Invalid start time")
 
-    # The org's window must stay inside the admin's window for the quiz.
-    q_open = quiz.get("access_opens")
-    q_close = quiz.get("access_closes")
-    if q_open and payload.opens_at < str(q_open):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Your start time can't be before the quiz opens ({q_open}).",
-        )
-    if q_close and (payload.closes_at or payload.opens_at) > str(q_close):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Your window can't end after the quiz closes ({q_close}).",
-        )
+    # The start time must fall inside the admin's window for the quiz.
+    q_open = parse_utc(quiz.get("access_opens"))
+    q_close = parse_utc(quiz.get("access_closes"))
+    if q_open and opens < q_open:
+        raise HTTPException(status_code=400, detail="Your start time can't be before the quiz opens.")
+    if q_close and opens >= q_close:
+        raise HTTPException(status_code=400, detail="Your start time must be before the quiz closes.")
 
     doc = {
         "organization_id": org_id,
         "quiz_id": payload.quiz_id,
-        "opens_at": payload.opens_at,
-        "closes_at": payload.closes_at,
+        "opens_at": utc_iso(opens),
+        "closes_at": None,
         "updated_at": datetime.utcnow(),
     }
     await db.org_quiz_schedules.update_one(
@@ -583,12 +591,13 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
         upsert=True,
     )
 
+    # Only the students this quiz is for — mailing the whole roster told
+    # students about quizzes they can't even open.
+    recipients = await org_students_for_quiz(quiz, org_id)
+
     notified = 0
     if payload.notify:
-        students = await db.users.find(
-            {"role": "student", "organization_id": org_id}
-        ).to_list(length=None)
-        for s in students:
+        for s in recipients:
             if not s.get("email"):
                 continue
             try:
@@ -597,9 +606,10 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
                     s["email"],
                     s.get("name") or s.get("first_name") or "there",
                     quiz.get("title") or "Quiz",
-                    payload.opens_at,
-                    payload.closes_at,
+                    opens,
+                    q_close,
                     org.get("organization_name"),
+                    payload.timezone,
                 )
                 notified += 1
             except Exception as exc:  # pragma: no cover
@@ -608,9 +618,10 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
     return {
         "message": "Quiz schedule saved",
         "quiz_id": payload.quiz_id,
-        "opens_at": payload.opens_at,
-        "closes_at": payload.closes_at,
+        "opens_at": doc["opens_at"],
         "students_notified": notified,
+        "students_matched": len(recipients),
+        "quiz_level": quiz.get("level"),
     }
 
 

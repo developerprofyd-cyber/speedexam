@@ -74,8 +74,8 @@ class OrgStudentUpdate(BaseModel):
 class OrgQuizSchedule(BaseModel):
     """An organization's access window for a quiz, applied to its own students."""
     quiz_id: str
-    opens_at: str                           # ISO datetime "2026-09-10T09:00:00"
-    closes_at: Optional[str] = None
+    opens_at: str                           # UTC ISO datetime "2026-09-10T09:00:00Z"
+    timezone: Optional[str] = None          # org's IANA zone, for the email
     notify: bool = True                     # email affected students
 
 

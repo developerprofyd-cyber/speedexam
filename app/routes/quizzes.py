@@ -28,6 +28,7 @@ from app.services.quiz_schedule import (
     student_window,
     overlay_student_window,
     org_assignment_access,
+    parse_utc,
 )
 from app.core.config import settings
 
@@ -231,9 +232,6 @@ async def get_quiz(
 
     quiz["_id"] = str(quiz["_id"])
 
-    # Expiry and access window checks
-    now_str = datetime.utcnow().isoformat()
-
     is_admin = token.get("role") == "admin"
 
     # Every non-admin caller must be a real, verified student — the role and
@@ -306,18 +304,19 @@ async def get_quiz(
                 )
             quiz = overlay_student_window(quiz, s_window)
 
-        opens_at = quiz.get("access_opens")
-        closes_at = quiz.get("access_closes")
+        now = datetime.utcnow()
+        opens_at = parse_utc(quiz.get("access_opens"))
+        closes_at = parse_utc(quiz.get("access_closes"))
 
         # Check if quiz is open yet
-        if opens_at and now_str < opens_at:
+        if opens_at and now < opens_at:
             raise HTTPException(
                 status_code=403,
-                detail=f"This quiz is scheduled to open at {opens_at}."
+                detail="This quiz hasn't opened for you yet."
             )
 
         # Check if quiz has expired / deadline passed
-        if closes_at and now_str > closes_at:
+        if closes_at and now > closes_at:
             raise HTTPException(
                 status_code=403,
                 detail="Access restricted: The deadline for this quiz has passed."

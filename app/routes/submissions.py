@@ -58,7 +58,8 @@ async def submit_quiz(
     })
     if not student:
         raise HTTPException(status_code=403, detail="You can only submit for your own student account")
-    await enforce_quiz_access(quiz, student)
+    # Auto-submit fires right at the deadline, so don't reject on close here.
+    await enforce_quiz_access(quiz, student, enforce_close=False)
 
     answers = [
         answer.normalized()

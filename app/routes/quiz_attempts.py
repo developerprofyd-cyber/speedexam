@@ -410,7 +410,7 @@ async def resume_attempt(
     """
     quiz = await get_quiz_or_404(quiz_id)
     student = await get_authenticated_student(student_id, token)
-    await enforce_quiz_access(quiz, student)
+    await enforce_quiz_access(quiz, student, enforce_close=False)
 
     attempt = await db.quiz_attempts.find_one({
         "quiz_id": quiz_id,

@@ -27,6 +27,7 @@ from app.core.schooling import (
 )
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
+from app.services.quiz_schedule import parse_utc, utc_iso
 from fastapi import Depends
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
@@ -1290,32 +1291,6 @@ async def _assigned_quiz_ids_for_student(student: dict) -> set:
     return matching
 
 
-def _parse_dt(value) -> Optional[datetime]:
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None)
-    if isinstance(value, str) and value:
-        try:
-            return datetime.fromisoformat(value.replace("Z", "")).replace(tzinfo=None)
-        except ValueError:
-            return None
-    return None
-
-
-def _schedule_close(quiz: dict, start: datetime) -> datetime:
-    """When a booked start should close: the quiz's own deadline if it's later,
-    else the chosen start plus the quiz duration (+30 min grace, min 2h)."""
-    own_close = _parse_dt(quiz.get("access_closes"))
-    if own_close and own_close > start:
-        return own_close
-    minutes = 120
-    if quiz.get("timer_mode") == "overall":
-        try:
-            minutes = max(int(str(quiz.get("timer_value")).strip()) + 30, 30)
-        except (TypeError, ValueError):
-            minutes = 120
-    return start + timedelta(minutes=minutes)
-
-
 @router.put("/{student_id}/profile")
 async def update_student_profile(
     student_id: str,
@@ -1400,16 +1375,12 @@ async def list_student_schedules(student_id: str, token: dict = Depends(get_curr
             continue
         sch = schedules.get(qid)
 
-        def _iso(v):
-            return v.isoformat() if isinstance(v, datetime) else v
-
         out.append({
             "quiz_id": qid,
             "quiz_title": quiz.get("title"),
             "default_opens_at": quiz.get("access_opens"),
             "default_closes_at": quiz.get("access_closes"),
-            "scheduled_start": _iso(sch.get("opens_at")) if sch else None,
-            "scheduled_close": _iso(sch.get("closes_at")) if sch else None,
+            "scheduled_start": utc_iso(sch.get("opens_at")) if sch else None,
             "is_scheduled": bool(sch),
             "submitted": qid in submitted,
         })
@@ -1440,36 +1411,22 @@ async def set_student_schedule(
     if await db.submissions.find_one({"student_id": student_id, "quiz_id": payload.quiz_id}):
         raise HTTPException(status_code=409, detail="You've already taken this quiz.")
 
-    start = payload.scheduled_start
-    if start.tzinfo is not None:
-        start = start.replace(tzinfo=None)
+    start = parse_utc(payload.scheduled_start)
     now = datetime.utcnow()
     if start <= now + timedelta(minutes=1):
         raise HTTPException(status_code=400, detail="Pick a start time in the future.")
 
-    own_open = _parse_dt(quiz.get("access_opens"))
+    own_open = parse_utc(quiz.get("access_opens"))
     if own_open and start < own_open:
         raise HTTPException(
             status_code=400,
             detail=f"This quiz isn't open until {own_open.isoformat()}.",
         )
-    own_close = _parse_dt(quiz.get("access_closes"))
+    own_close = parse_utc(quiz.get("access_closes"))
     if own_close and start >= own_close:
         raise HTTPException(status_code=400, detail="That's after this quiz closes.")
 
-    close = _schedule_close(quiz, start)
-    # Stored as ISO strings to match org schedules and quiz.access_opens, so the
-    # string comparisons in get_quiz keep working. `start`/`close` hold the
-    # exact wall-clock numbers the student's browser sent (their own local
-    # time, never converted to real UTC) — do NOT tag them with "Z". A "Z"
-    # falsely claims these are UTC instants, so the frontend's `new Date(...)`
-    # (which correctly parses "Z" as UTC) shifts the displayed/re-edited time
-    # by the viewer's UTC offset on top of numbers that are already local,
-    # producing a compounding drift on every reschedule. Org scheduling
-    # (organization/schedule/page.tsx) deliberately keeps these values
-    # untagged for the same reason — keep this path consistent with it.
-    start_iso = start.isoformat()
-    close_iso = close.isoformat()
+    start_iso = utc_iso(start)
     await db.student_quiz_schedules.update_one(
         {"student_id": student_id, "quiz_id": payload.quiz_id},
         {
@@ -1477,7 +1434,7 @@ async def set_student_schedule(
                 "student_id": student_id,
                 "quiz_id": payload.quiz_id,
                 "opens_at": start_iso,
-                "closes_at": close_iso,
+                "closes_at": None,
                 "updated_at": now,
             },
             "$setOnInsert": {"created_at": now},
@@ -1488,7 +1445,6 @@ async def set_student_schedule(
         "message": "Quiz scheduled",
         "quiz_id": payload.quiz_id,
         "scheduled_start": start_iso,
-        "scheduled_close": close_iso,
     }
 
 

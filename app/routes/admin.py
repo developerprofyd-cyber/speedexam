@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.core.cache import cache_get_json, cache_set_json
 from app.core.security import get_current_admin
 from app.database.mongodb import db
+from app.services.quiz_schedule import utc_iso
 
 router = APIRouter(
     prefix="/admin",
@@ -259,8 +260,8 @@ async def organization_schedules(org_id: str):
         out.append({
             "quiz_id": qid,
             "quiz_title": quiz.get("title"),
-            "opens_at": s.get("opens_at"),
-            "closes_at": s.get("closes_at"),
+            "opens_at": utc_iso(s.get("opens_at")),
+            "closes_at": None,
             "updated_at": updated.isoformat() if isinstance(updated, datetime) else updated,
         })
     out.sort(key=lambda x: str(x.get("opens_at") or ""))
@@ -281,13 +282,12 @@ async def admin_student_schedules(student_id: str):
         if not quiz:
             continue
         opens = s.get("opens_at")
-        closes = s.get("closes_at")
         submitted = bool(await db.submissions.find_one({"student_id": student_id, "quiz_id": qid}))
         schedules.append({
             "quiz_id": qid,
             "quiz_title": quiz.get("title"),
-            "opens_at": opens.isoformat() if isinstance(opens, datetime) else opens,
-            "closes_at": closes.isoformat() if isinstance(closes, datetime) else closes,
+            "opens_at": utc_iso(opens),
+            "closes_at": None,
             "submitted": submitted,
         })
     schedules.sort(key=lambda x: str(x.get("opens_at") or ""))
