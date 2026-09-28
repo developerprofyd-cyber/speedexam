@@ -27,6 +27,8 @@ from app.models.user import (
     AdminRegister,
     AdminLogin,
     BulkStudentEntry,
+    SignupStart,
+    SignupComplete,
     OTPVerify,
     OTPResend,
     ForgotPasswordRequest,
