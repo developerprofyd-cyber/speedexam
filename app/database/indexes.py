@@ -29,6 +29,8 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     ("users", [("student_id", ASCENDING)], {"name": "student_id_1"}),
     # Login, registration dedupe, password-reset flows.
     ("users", [("email", ASCENDING)], {"name": "email_1"}),
+    # Sign-in for organization students who have no email address.
+    ("users", [("username", ASCENDING)], {"name": "username_1"}),
     # Directory listings: find({"role": "student"}) — prefix of this compound.
     # Also serves find({"role": .., "organization_id": ..}).
     ("users", [("role", ASCENDING), ("organization_id", ASCENDING)],

@@ -4,7 +4,10 @@ Shared helpers for creating student accounts and running the email-verification
 """
 
 import asyncio
+import io
 import random
+import re
+import secrets
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -14,6 +17,55 @@ from app.core.security import hash_password
 from app.database.mongodb import db
 
 OTP_TTL_MINUTES = 10
+
+# ── Login credentials for students with no email address ─────────────────────
+# A school may hold no email for its pupils. Those accounts get a generated
+# username instead, which they sign in with in place of an email. Nothing is
+# ever emailed to them — the school hands out the credentials itself.
+
+# Ambiguous characters (0/O, 1/l/I) are left out: these passwords get printed
+# on a sheet and typed in by hand.
+_PW_LOWER = "abcdefghijkmnpqrstuvwxyz"
+_PW_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+_PW_DIGITS = "23456789"
+
+
+def generate_password(length: int = 10) -> str:
+    """A random password that always satisfies `validate_new_password`."""
+    length = max(length, 8)
+    pool = _PW_LOWER + _PW_UPPER + _PW_DIGITS
+    chars = [
+        secrets.choice(_PW_LOWER),
+        secrets.choice(_PW_UPPER),
+        secrets.choice(_PW_DIGITS),
+    ]
+    chars += [secrets.choice(pool) for _ in range(length - 3)]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+async def generate_username(
+    first_name: str, last_name: str, taken: set[str] | None = None
+) -> str:
+    """A unique login name, e.g. "ahmadkhan4821".
+
+    `taken` collects the names handed out in this batch, which aren't in the
+    database yet.
+    """
+    base = re.sub(r"[^a-z0-9]", "", f"{first_name}{last_name}".lower())[:14] or "student"
+    taken = taken if taken is not None else set()
+    for _ in range(40):
+        candidate = f"{base}{secrets.randbelow(9000) + 1000}"
+        if candidate in taken:
+            continue
+        if await db.users.find_one({"username": candidate}, {"_id": 1}):
+            taken.add(candidate)
+            continue
+        taken.add(candidate)
+        return candidate
+    candidate = f"{base}{uuid4().hex[:8]}"
+    taken.add(candidate)
+    return candidate
 
 
 def _new_otp() -> tuple[str, datetime]:
@@ -39,8 +91,9 @@ async def create_pending_student(
     *,
     first_name: str,
     last_name: str,
-    email: str,
+    email: str | None,
     password: str,
+    username: str | None = None,
     year_group: str | None = None,
     country: str | None = None,
     state: str | None = None,
@@ -64,8 +117,13 @@ async def create_pending_student(
     - licensed: for organization students, whether this student holds one of
       the org's paid licences. Org students are added unlicensed and the
       coordinator assigns licences to them from the roster.
+    - username: for a student with no email, the name they sign in with.
+      Such an account can't be verified or emailed, so it's created active.
     """
-    email = email.strip().lower()
+    email = (email or "").strip().lower() or None
+    if not email:
+        require_verification = False
+        send_email = False
     student_type = "organization" if organization_id else "solo"
 
     full_name = f"{first_name} {last_name}".strip()
@@ -78,6 +136,8 @@ async def create_pending_student(
         # this; a student editing their name in the portal only changes `name`.
         "legal_name": full_name,
         "email": email,
+        # Sign-in name for students with no email; None for everyone else.
+        "username": username,
         "password": await asyncio.to_thread(hash_password, password),
         "role": "student",
         "student_type": student_type,
@@ -114,6 +174,48 @@ async def create_pending_student(
     return doc
 
 
+def build_credentials_xlsx(rows: list[dict], organization_name: str | None = None) -> bytes:
+    """The sign-in sheet handed to a school for its email-less students.
+
+    Passwords are stored hashed, so this file is the only copy — the school
+    has to keep it (or set a new password from the roster later).
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Login details"
+
+    headers = ["Student name", "Year group", "Username", "Password"]
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+
+    for r in rows:
+        ws.append([
+            r.get("name") or "",
+            r.get("year_group") or "",
+            r.get("username") or "",
+            r.get("password") or "",
+        ])
+
+    for column, width in zip("ABCD", (28, 22, 22, 16)):
+        ws.column_dimensions[column].width = width
+
+    note = ws.cell(row=ws.max_row + 2, column=1)
+    note.value = (
+        f"{organization_name or 'Your organization'}: these students sign in at the "
+        "student login with the username above instead of an email address. "
+        "Keep this file safe — the passwords cannot be recovered afterwards."
+    )
+    note.font = Font(italic=True)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
 def official_name(user: dict) -> str:
     """The student's name as fixed at registration — shown to admins and schools
     and printed on certificates. Not affected by the student editing their
@@ -129,7 +231,8 @@ def student_public(user: dict) -> dict:
         "first_name": user.get("first_name"),
         "last_name": user.get("last_name"),
         "name": user.get("name"),
-        "email": user["email"],
+        "email": user.get("email"),
+        "username": user.get("username"),
         "image_url": user.get("image_url"),
         "phone_number": user.get("phone_number"),
         "phone": user.get("phone"),

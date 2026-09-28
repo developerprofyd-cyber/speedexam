@@ -59,7 +59,11 @@ CFG = json.loads(_CONFIG_PATH.read_text())
 QUIZ_ID: str = CFG["quiz_id"]
 NUM_STUDENTS: int = CFG["num_students"]
 EMAIL_PATTERN: str = CFG["email_pattern"]
-PASSWORD: str = CFG["password"]
+PASSWORD: str | None = os.environ.get("LOADTEST_PASSWORD") or CFG.get("password")
+if not PASSWORD:
+    raise RuntimeError(
+        "LOADTEST_PASSWORD is not set — set the same test password used during seeding"
+    )
 QUESTIONS: list[dict] = CFG["questions"]
 
 AUTOSAVES = int(os.environ.get("LT_AUTOSAVES", "6"))

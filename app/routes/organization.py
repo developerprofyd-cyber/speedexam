@@ -13,7 +13,9 @@ from app.core.security import get_current_org, hash_password
 from app.database.mongodb import db
 from app.models.organization import OrgStudentCreate, OrgStudentUpdate, OrgQuizSchedule, LicenceChange
 from app.services.scoring import is_correct_answer
-from app.services.student_accounts import create_pending_student, official_name
+from app.services.student_accounts import (
+    create_pending_student, generate_password, generate_username, official_name,
+)
 from app.services.results_visibility import results_visible
 from app.services.quiz_schedule import (
     org_students_by_quiz, org_students_for_quiz, parse_utc, utc_iso,
@@ -248,17 +250,33 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
     joins the roster *unlicensed* and the coordinator assigns a licence to
     them separately. The student is active immediately (no OTP) and gets a
     welcome email.
+
+    With no email address, the student gets a generated username and password
+    instead, returned once in the response for the school to pass on. Nothing
+    is emailed to them.
     """
     org_id = _org_id_from_token(org)
-    email = payload.email.strip().lower()
-    if await db.users.find_one({"email": email}):
-        raise HTTPException(status_code=400, detail="A user with this email already exists")
+    first_name = payload.first_name.strip()
+    last_name = payload.last_name.strip()
+    email = payload.email.strip().lower() if payload.email else None
+
+    username = None
+    password = payload.password
+    if email:
+        if await db.users.find_one({"email": email}):
+            raise HTTPException(status_code=400, detail="A user with this email already exists")
+        if not password:
+            raise HTTPException(status_code=400, detail="Password is required")
+    else:
+        username = await generate_username(first_name, last_name)
+        password = generate_password()
 
     doc = await create_pending_student(
-        first_name=payload.first_name.strip(),
-        last_name=payload.last_name.strip(),
+        first_name=first_name,
+        last_name=last_name,
         email=email,
-        password=payload.password,
+        username=username,
+        password=password,
         year_group=payload.year_group,
         country=payload.country,
         state=payload.state,
@@ -273,22 +291,30 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
     )
 
     # Welcome email (in addition to the OTP verification email)
-    try:
-        await asyncio.to_thread(
-            send_student_welcome_email,
-            email,
-            doc["name"],
-            org.get("organization_name"),
-            f"{settings.FRONTEND_URL}/login",
-        )
-    except Exception as exc:  # pragma: no cover
-        print(f"[EMAIL ERROR] welcome {email}: {exc}")
+    if email:
+        try:
+            await asyncio.to_thread(
+                send_student_welcome_email,
+                email,
+                doc["name"],
+                org.get("organization_name"),
+                f"{settings.FRONTEND_URL}/login",
+            )
+        except Exception as exc:  # pragma: no cover
+            print(f"[EMAIL ERROR] welcome {email}: {exc}")
 
     seats = await _seat_status(org_id)
     return {
-        "message": "Student added. Assign them a licence from the roster to activate quiz access.",
+        "message": (
+            "Student added. Assign them a licence from the roster to activate quiz access."
+            if email else
+            "Student added. Give them the username and password below — they can't be shown again."
+        ),
         "student_id": doc["student_id"],
         "email": doc["email"],
+        "username": doc.get("username"),
+        # Only for a student with no email: shown once, never stored in clear.
+        "password": None if email else password,
         "name": doc["name"],
         "year_group": doc["year_group"],
         "licensed": False,

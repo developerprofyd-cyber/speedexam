@@ -18,24 +18,57 @@ already exist. To wipe everything afterwards: python -m loadtest.cleanup_loadtes
 
 import argparse
 import asyncio
+import base64
 import json
+import mimetypes
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from motor.motor_asyncio import AsyncIOMotorClient
+from passlib.context import CryptContext
 from pymongo import UpdateOne
-
-from app.core.security import hash_password
-from app.database.mongodb import db
+from dotenv import load_dotenv
 
 QUIZ_TITLE = "__loadtest_quiz__"
 # example.com is RFC-2606 reserved and passes pydantic's EmailStr validation
 # (a `.test` TLD is rejected as a special-use domain).
 EMAIL_PATTERN = "loadtest+{i}@example.com"
 CONFIG_PATH = Path(__file__).parent / "config.json"
+IMAGE_DIR = Path(__file__).parent / "quiz_image"
+_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+load_dotenv()
 
 
-def _build_questions(n: int) -> list[dict]:
+def _get_database():
+    mongo_url = os.getenv("MONGO_URL")
+    database_name = os.getenv("DATABASE_NAME")
+    if not mongo_url or not database_name:
+        raise RuntimeError(
+            "MONGO_URL and DATABASE_NAME must be set; the standalone loadtest "
+            "seeder cannot import the backend app configuration"
+        )
+    client = AsyncIOMotorClient(mongo_url)
+    return client[database_name]
+
+
+def _load_quiz_image() -> str:
+    image_paths = sorted(
+        path for path in IMAGE_DIR.iterdir()
+        if path.is_file()
+        and (mimetypes.guess_type(path.name)[0] or "").startswith("image/")
+    ) if IMAGE_DIR.exists() else []
+    if not image_paths:
+        raise FileNotFoundError(f"No image found in {IMAGE_DIR}")
+
+    image_path = image_paths[0]
+    content_type = mimetypes.guess_type(image_path.name)[0] or "image/jpeg"
+    image_data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    print(f"using quiz image: {image_path.name}")
+    return f"data:{content_type};base64,{image_data}"
+
+
+def _build_questions(n: int, image_url: str) -> list[dict]:
     return [
         {
             "id": f"q{k+1}",
@@ -43,7 +76,7 @@ def _build_questions(n: int) -> list[dict]:
             "text": f"Load-test question {k + 1}?",
             "options": ["A", "B", "C", "D"],
             "correct_answer": str(k % 4),
-            "image_url": None,
+            "image_url": image_url,
             "marks": 1,
         }
         for k in range(n)
@@ -64,7 +97,8 @@ DEFAULT_SETTINGS = {
 
 async def seed(num_students: int, num_questions: int, password: str,
                year_group: str, country: str) -> None:
-    questions = _build_questions(num_questions)
+    db = _get_database()
+    questions = _build_questions(num_questions, _load_quiz_image())
 
     # ── Quiz ────────────────────────────────────────────────────────────────
     existing = await db.quizzes.find_one({"title": QUIZ_TITLE})
@@ -105,7 +139,7 @@ async def seed(num_students: int, num_questions: int, password: str,
 
     # One bcrypt hash reused for every test account — login still verifies fine
     # and this keeps seeding fast.
-    shared_hash = hash_password(password)
+    shared_hash = _pwd_context.hash(password)
     now = datetime.utcnow()
 
     to_insert = []
@@ -171,7 +205,6 @@ async def seed(num_students: int, num_questions: int, password: str,
         "quiz_id": quiz_id,
         "num_students": num_students,
         "email_pattern": EMAIL_PATTERN,
-        "password": password,
         "num_questions": num_questions,
         "questions": [{"id": q["id"], "correct_answer": q["correct_answer"]}
                       for q in questions],
@@ -183,7 +216,10 @@ async def seed(num_students: int, num_questions: int, password: str,
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--num", type=int, default=5000, help="number of test students")
-    p.add_argument("--questions", type=int, default=10)
+    p.add_argument(
+        "--questions", type=int, default=25,
+        help="number of questions in the quiz (default: 25)",
+    )
     p.add_argument(
         "--password",
         default=os.getenv("LOADTEST_PASSWORD"),

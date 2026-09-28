@@ -2,21 +2,23 @@ from pydantic import BaseModel, EmailStr, Field, field_validator, model_validato
 from typing import List, Optional
 
 from app.core.schooling import normalize_country, normalize_school_level, extract_level
-from app.models.user import validate_new_password
+from app.models.user import validate_new_password, validate_org_name, validate_person_name
 
 
 class OrgStudentCreate(BaseModel):
     """
     A single student added manually from the organization portal.
-    Name, email, password, country and year_group are required — a student
-    without a year_group can't be placed in a level, so it can never auto-
-    receive a level-targeted quiz. Everything else (state, city, phone) stays
-    optional.
+    Name, country and year_group are required — a student without a
+    year_group can't be placed in a level, so it can never auto-receive a
+    level-targeted quiz. Everything else (state, city, phone) stays optional.
+
+    Email and password may be left out for a school that holds no email for
+    the pupil: the portal then generates a username and password instead.
     """
     first_name: str
     last_name: str
-    email: EmailStr
-    password: str
+    email: Optional[EmailStr] = None
+    password: Optional[str] = None
     country: str
     year_group: str
     state: Optional[str] = None
@@ -25,7 +27,21 @@ class OrgStudentCreate(BaseModel):
     phone_number: Optional[str] = None
     level: Optional[str] = None
 
-    _validate_password = field_validator("password")(validate_new_password)
+    @field_validator("first_name")
+    @classmethod
+    def _check_first_name(cls, v: str) -> str:
+        return validate_person_name(v, "First name")
+
+    @field_validator("last_name")
+    @classmethod
+    def _check_last_name(cls, v: str) -> str:
+        return validate_person_name(v, "Last name")
+
+    @model_validator(mode="after")
+    def _check_password(self):
+        if self.password is not None:
+            validate_new_password(self.password)
+        return self
 
     @model_validator(mode="after")
     def _normalize(self):
@@ -41,7 +57,12 @@ class OrgStudentCreate(BaseModel):
 
 class AdminSoloStudentCreate(OrgStudentCreate):
     """Admin adds a solo student manually — same fields as an organization
-    student, plus the registration session (an intake like 'October 2026')."""
+    student, plus the registration session (an intake like 'October 2026').
+
+    A solo student pays for their own access, so an email is always required.
+    """
+    email: EmailStr
+    password: str
     session: Optional[str] = None
 
 
@@ -49,6 +70,11 @@ class OrgStudentUpdate(BaseModel):
     """Edit a student from the organization portal. All fields optional."""
     first_name: Optional[str] = None
     last_name: Optional[str] = None
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def _check_names(cls, v: Optional[str]) -> Optional[str]:
+        return validate_person_name(v, "Name") if v is not None else v
     email: Optional[EmailStr] = None
     password: Optional[str] = None          # only changes if provided
     year_group: Optional[str] = None
@@ -103,6 +129,16 @@ class OrganizationRegister(BaseModel):
     password: str
 
     _validate_password = field_validator("password")(validate_new_password)
+
+    @field_validator("name")
+    @classmethod
+    def _check_org_name(cls, v: str) -> str:
+        return validate_org_name(v, "Organization name")
+
+    @field_validator("coordinator_name")
+    @classmethod
+    def _check_coordinator(cls, v: str) -> str:
+        return validate_person_name(v, "Coordinator name")
 
 
 class OrganizationLogin(BaseModel):

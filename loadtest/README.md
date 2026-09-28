@@ -18,6 +18,10 @@ Creates a throwaway quiz + an "everyone" assignment + N student accounts
 (`loadtest+<i>@example.com`) and writes `loadtest/config.json`. Provide the
 throwaway account password through `LOADTEST_PASSWORD` in the local `.env` or
 with the `--password` command-line option; it is never stored in source code.
+By default it creates 25 questions and embeds the first image found in
+`loadtest/quiz_image` into every question. The image is sent as part of the
+seed request, so the complete `loadtest` folder can be copied to another
+machine without sharing local image paths with the API server.
 
 The same password is reused by `SignupStudent` (below) to register brand-new
 accounts through the real `/auth/student/register` endpoint, which enforces
@@ -25,9 +29,21 @@ a password policy — pick one with 8+ characters, an uppercase letter, a
 lowercase letter and a digit, or every signup in the test will fail with a
 422.
 
+`config.json` is generated output and is intentionally excluded from git. If
+the `loadtest` folder is copied to another machine, run the seed command there
+to create it. The generated config contains quiz metadata only; set the test
+password separately on that machine:
+
+```powershell
+$env:LOADTEST_PASSWORD = "<the same test password used during seeding>"
+```
+
 ```bash
 python -m loadtest.seed_loadtest --num 5000
 ```
+
+Use `--questions N` to choose a different question count. The image must remain
+in `loadtest/quiz_image` when seeding.
 
 Seed **more** students than concurrent users (e.g. `--num 6000` for 5,000 users)
 so users rarely collide on the same account. A student can only submit once —
@@ -57,6 +73,13 @@ Ramp to 5,000 over ~25s, hold 15 min, use all CPU cores:
 locust -f loadtest/locustfile.py --host https://api.questxquiz.com \
        --users 5000 --spawn-rate 200 --run-time 15m --processes -1 \
        --headless --csv loadtest/report --html loadtest/report.html
+```
+
+Alternatively, run the shared runner from any directory after copying the
+`loadtest` folder:
+
+```powershell
+.\loadtest\run.ps1 -Users 500 -HostUrl https://api.questxquiz.com -RunTime 10m
 ```
 
 Interactive UI instead of `--headless`: drop the last three flags and open

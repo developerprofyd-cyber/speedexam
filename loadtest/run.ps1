@@ -5,7 +5,11 @@ param(
 )
 
 $SpawnRate = [Math]::Max([Math]::Ceiling($Users / 10), 1)
+$LoadTestDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LocustFile = Join-Path $LoadTestDir "locustfile.py"
+$ReportBase = Join-Path $LoadTestDir "report"
+$HtmlReport = Join-Path $LoadTestDir "report.html"
 
-locust -f loadtest/locustfile.py --host $HostUrl `
+locust -f $LocustFile --host $HostUrl `
        --users $Users --spawn-rate $SpawnRate --run-time $RunTime `
-       --headless --csv loadtest/report --html loadtest/report.html
+    --headless --csv $ReportBase --html $HtmlReport

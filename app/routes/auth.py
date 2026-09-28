@@ -7,13 +7,20 @@ from uuid import uuid4
 from typing import Optional
 from bson import ObjectId
 from app.database.mongodb import db
+import base64
 import csv
+import hashlib
+import hmac
 import io
+import secrets
 from openpyxl import load_workbook
 from pydantic import EmailStr
 from app.core.email import send_otp_email, send_student_welcome_email
 from app.core.config import settings
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
+from jose import JWTError, jwt
+from jose.exceptions import ExpiredSignatureError
+
 from app.models.user import (
     UserCreate,
     UserLogin,
@@ -41,7 +48,10 @@ from app.core.security import (
     create_access_token,
     get_current_org,
 )
-from app.services.student_accounts import send_otp, student_public
+from app.services.student_accounts import (
+    build_credentials_xlsx, generate_password, generate_username, send_otp,
+    student_public,
+)
 
 router = APIRouter(
     prefix="/auth",
@@ -90,10 +100,17 @@ async def unified_login(payload: UserLogin):
     """
     One sign-in endpoint for every account type. Figures out who the person is
     from their email — no "login as" selector needed.
+
+    Organization students with no email sign in with a generated username
+    instead; anything without an "@" is treated as one.
     """
     email = payload.email.strip().lower()
+    is_email = "@" in email
 
-    user = await db.users.find_one({"email": email})
+    user = await (
+        db.users.find_one({"email": email}) if is_email
+        else db.users.find_one({"username": email, "role": "student"})
+    )
     if user:
         role = user.get("role")
         if role == "admin":
@@ -107,7 +124,7 @@ async def unified_login(payload: UserLogin):
         if role == "student":
             return await _login_student(user, payload.password)
 
-    org = await db.organizations.find_one({"contact_email": email})
+    org = await db.organizations.find_one({"contact_email": email}) if is_email else None
     if org:
         if not org.get("password") or not await asyncio.to_thread(verify_password, payload.password, org["password"]):
             raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -223,34 +240,124 @@ async def admin_login(admin: AdminLogin):
 # STUDENT REGISTER
 # ==================================================
 
-@router.post("/student/register")
-async def register_student(user: UserCreate):
+# ── Signup: nothing is stored until the address is proven ───────────────────
+# Step 1 (`/student/register`) takes only the email, emails a code and returns
+# a signed token holding the email and a keyed hash of that code. Step 2
+# (`/student/register/complete`) takes the token, the code and the form the
+# browser has been holding, and creates the account.
+#
+# Nothing about an unverified person is written anywhere on the server — no
+# collection, no cache. The form lives in the visitor's own sessionStorage
+# until they verify, and the code lives in the token in their browser.
 
-    existing = await db.users.find_one(
+SIGNUP_TOKEN_MINUTES = 15
+SIGNUP_TOKEN_PURPOSE = "signup_email_verify"
+
+
+def _signup_otp() -> str:
+    # Six digits, not four: the code can't be invalidated server-side after N
+    # wrong tries (there's no server-side state), so the guess space carries
+    # that weight instead — a million combinations against a 15-minute token.
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def _otp_fingerprint(email: str, otp: str) -> str:
+    """Keyed hash of the code, safe to carry inside the token.
+
+    Keyed with the app secret, so holding the token tells an attacker nothing
+    about the code — they can't hash candidates offline without the key.
+    """
+    return hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"{email}:{otp}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+@router.post("/student/register")
+@router.post("/student/register/start")
+async def start_student_registration(payload: SignupStart):
+    """Step 1 — email a verification code. No account, no stored data."""
+    email = payload.email.strip().lower()
+
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="Student already exists")
+
+    otp = _signup_otp()
+    token = create_access_token(
         {
-            "email": user.email
-        }
+            "purpose": SIGNUP_TOKEN_PURPOSE,
+            "email": email,
+            "otp": _otp_fingerprint(email, otp),
+        },
+        timedelta(minutes=SIGNUP_TOKEN_MINUTES),
     )
 
-    if existing:
+    try:
+        # No name yet — and that's deliberate. Nothing the sender typed is
+        # echoed into this email, so the form can't be used to mail text to
+        # a stranger.
+        await asyncio.to_thread(send_otp_email, email, otp, "there")
+    except Exception as exc:
+        print(f"[EMAIL ERROR] {email}: {exc}")
+
+    return {
+        "message": "Check your email for the verification code.",
+        "email": email,
+        "verification_token": token,
+        "expires_in_minutes": SIGNUP_TOKEN_MINUTES,
+    }
+
+
+def _read_signup_token(token: str, otp: str) -> str:
+    """Return the verified email, or raise."""
+    try:
+        claims = jwt.decode(
+            token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM]
+        )
+    except ExpiredSignatureError:
         raise HTTPException(
             status_code=400,
-            detail="Student already exists"
+            detail="This code has expired. Please start again.",
+        )
+    except JWTError:
+        raise HTTPException(status_code=400, detail="Invalid verification request.")
+
+    if claims.get("purpose") != SIGNUP_TOKEN_PURPOSE:
+        raise HTTPException(status_code=400, detail="Invalid verification request.")
+
+    email = (claims.get("email") or "").strip().lower()
+    expected = claims.get("otp") or ""
+    if not email or not secrets.compare_digest(expected, _otp_fingerprint(email, otp.strip())):
+        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+    return email
+
+
+@router.post("/student/register/complete")
+async def complete_student_registration(payload: SignupComplete):
+    """Step 2 — code checked, create the account from the browser's form."""
+    email = _read_signup_token(payload.verification_token, payload.otp)
+
+    user = payload.profile
+    if user.email.strip().lower() != email:
+        raise HTTPException(
+            status_code=400,
+            detail="This code was sent to a different email address.",
         )
 
-    student_id = str(uuid4())
-    otp = f"{random.randint(1000, 9999)}"
-    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="Student already exists")
 
-    payload = {
-        "student_id": student_id,
+    full_name = f"{user.first_name} {user.last_name}".strip()
+    doc = {
+        "student_id": str(uuid4()),
         "first_name": user.first_name,
         "last_name": user.last_name,
-        "name": f"{user.first_name} {user.last_name}".strip(),
+        "name": full_name,
         # Name at registration — staff views and certificates use this even if
         # the student later edits their display name in the portal.
-        "legal_name": f"{user.first_name} {user.last_name}".strip(),
-        "email": user.email,
+        "legal_name": full_name,
+        "email": email,
         "password": await asyncio.to_thread(hash_password, user.password),
 
         "role": "student",
@@ -279,27 +386,23 @@ async def register_student(user: UserCreate):
         "organization_id": user.organization_id,
         "organization_name": user.organization_name,
 
-        "status": "pending",
-        "is_verified": False,
-        "otp": otp,
-        "otp_expiry": otp_expiry,
-        "created_at": datetime.utcnow()
+        # The address is proven by the time we get here.
+        "status": "active",
+        "is_verified": True,
+        "created_at": datetime.utcnow(),
     }
-
-    result = await db.users.insert_one(payload)
-
-    try:
-        await asyncio.to_thread(send_otp_email, user.email, otp, f"{user.first_name} {user.last_name}".strip())
-    except Exception as e:
-        # Registration still succeeds — student can hit resend-otp
-        print(f"[EMAIL ERROR] {user.email}: {e}")
+    result = await db.users.insert_one(doc)
+    doc["_id"] = result.inserted_id
 
     return {
-        "message": "Registered successfully. Check your email for the OTP.",
-        "id": str(result.inserted_id),
-        "student_id": student_id,
-        # "otp": otp  ← remove in production
+        "message": "Email verified successfully.",
+        "access_token": _student_token(doc),
+        "token_type": "bearer",
+        "role": "student",
+        "student": student_public(doc),
+        "next": "/student/dashboard" if doc.get("organization_id") else "/payment",
     }
+
 
 # ==================================================
 # STUDENT LOGIN
@@ -308,10 +411,11 @@ async def register_student(user: UserCreate):
 @router.post("/student/login")
 async def student_login(user: UserLogin):
 
+    identifier = user.email.strip().lower()
     db_user = await db.users.find_one(
         {
-            "email": user.email,
-            "role": "student"
+            ("email" if "@" in identifier else "username"): identifier,
+            "role": "student",
         }
     )
 
@@ -336,6 +440,10 @@ async def register_organization_students_csv(
     # Level chosen from a dropdown, applied to every row that has no year_group
     # of its own — so the CSV doesn't need a year_group column.
     year_group: Optional[str] = Form(None),
+    # The school holds no email addresses for these pupils: the file carries
+    # no email/password columns and the import generates a username and
+    # password for every row, returned as a spreadsheet to hand out.
+    no_email: bool = Form(False),
     file: UploadFile = File(...),
 ):
     # The uploading org is whoever the bearer token says it is — the
@@ -392,7 +500,9 @@ async def register_organization_students_csv(
 
     batch_year_group = (year_group or "").strip() or None
     # year_group only has to be a column if there's no batch level to fall back on.
-    required_cols = {"first_name", "last_name", "email", "password"}
+    required_cols = {"first_name", "last_name"} if no_email else {
+        "first_name", "last_name", "email", "password"
+    }
     if not batch_year_group:
         required_cols.add("year_group")
     if not required_cols.issubset(set(fieldnames)):
@@ -423,8 +533,8 @@ async def register_organization_students_csv(
             student = BulkStudentEntry(
                 first_name=row["first_name"].strip(),
                 last_name=row["last_name"].strip(),
-                email=row["email"].strip(),
-                password=row["password"].strip(),
+                email=None if no_email else row["email"].strip(),
+                password=None if no_email else row["password"].strip(),
                 year_group=(row.get("year_group", "").strip() or batch_year_group or ""),
                 phone=row["phone"].strip() if has_phone and row.get("phone", "").strip() else None,
                 country=row["country"].strip() if has_country and row.get("country", "").strip() else None,
@@ -463,7 +573,7 @@ async def register_organization_students_csv(
     # a country to validate the Grade/Year number range.
     org_country = normalize_country(organization_doc.get("country")) if organization_doc.get("country") else None
 
-    incoming_emails = [s.email for s in students]
+    incoming_emails = [s.email for s in students if s.email]
 
     existing_cursor = db.users.find(
         {"email": {"$in": incoming_emails}},
@@ -473,15 +583,21 @@ async def register_organization_students_csv(
     existing_emails = {d["email"] for d in existing_docs}
 
     seen_emails = set()
+    taken_usernames: set[str] = set()
     to_insert = []
+    credentials = []
     skipped = []
 
     for student in students:
-        if student.email in existing_emails or student.email in seen_emails:
+        # Email-less rows can't be deduplicated by address — two pupils with
+        # the same name are two different pupils, and each gets its own
+        # username.
+        if student.email and (student.email in existing_emails or student.email in seen_emails):
             skipped.append({"email": student.email, "reason": "duplicate"})
             continue
 
-        seen_emails.add(student.email)
+        if student.email:
+            seen_emails.add(student.email)
         student_id = str(uuid4())
         student_country = student.country or batch_country or org_country
 
@@ -491,6 +607,20 @@ async def register_organization_students_csv(
             row_errors.append({"email": student.email, "error": str(e)})
             continue
 
+        username = None
+        raw_password = student.password
+        if not student.email:
+            username = await generate_username(
+                student.first_name, student.last_name, taken_usernames
+            )
+            raw_password = generate_password()
+            credentials.append({
+                "name": student.full_name,
+                "year_group": year_group,
+                "username": username,
+                "password": raw_password,
+            })
+
         to_insert.append({
             "student_id": student_id,
             "first_name": student.first_name,
@@ -498,7 +628,8 @@ async def register_organization_students_csv(
             "name": student.full_name,
             "legal_name": student.full_name,
             "email": student.email,
-            "password": await asyncio.to_thread(hash_password, student.password),
+            "username": username,
+            "password": await asyncio.to_thread(hash_password, raw_password),
             "role": "student",
             "student_type": "organization",
             "year_group": year_group,
@@ -527,8 +658,11 @@ async def register_organization_students_csv(
         result = await db.users.insert_many(to_insert, ordered=False)
         inserted_ids = [str(_id) for _id in result.inserted_ids]
 
-    # Welcome email to each imported student (best-effort)
+    # Welcome email to each imported student (best-effort). Students with no
+    # email address get nothing — their school hands out their credentials.
     for doc in to_insert:
+        if not doc.get("email"):
+            continue
         try:
             await asyncio.to_thread(
                 send_student_welcome_email,
@@ -540,12 +674,22 @@ async def register_organization_students_csv(
         except Exception as exc:  # pragma: no cover
             print(f"[EMAIL ERROR] welcome {doc.get('email')}: {exc}")
 
+    # The generated credentials go back once, as a spreadsheet to download —
+    # passwords are hashed on the way in and can't be shown again later.
+    credentials_xlsx = None
+    if credentials and inserted_ids:
+        credentials_xlsx = base64.b64encode(
+            build_credentials_xlsx(credentials, organization_doc.get("name"))
+        ).decode("ascii")
+
     return {
         "message": f"{len(inserted_ids)} students registered, {len(skipped)} skipped, {len(row_errors)} invalid rows",
         "inserted_count": len(inserted_ids),
         "inserted_ids": inserted_ids,
         "skipped_duplicates": skipped,
-        "row_errors": row_errors
+        "row_errors": row_errors,
+        "credentials": credentials,
+        "credentials_xlsx_base64": credentials_xlsx,
     }
 
 
@@ -555,7 +699,11 @@ async def register_organization_students_csv(
 
 @router.post("/verify-otp")
 async def verify_otp(payload: OTPVerify):
-    user = await db.users.find_one({"email": payload.email, "role": "student"})
+    # Accounts that already exist and still need verifying (staff-created, or
+    # from before signups were verified up front). A new signup never reaches
+    # here — it goes through /student/register/complete.
+    email = payload.email.strip().lower()
+    user = await db.users.find_one({"email": email, "role": "student"})
     if not user:
         raise HTTPException(status_code=404, detail="Student not found")
 
@@ -604,7 +752,10 @@ async def verify_otp(payload: OTPVerify):
 @router.post("/resend-otp")
 @router.post("/student/resend-otp")  # alias — some clients use this path
 async def resend_otp(payload: OTPResend):
-    user = await db.users.find_one({"email": payload.email, "role": "student"})
+    # A signup in progress re-requests its code from /student/register/start —
+    # this is only for accounts that already exist.
+    email = payload.email.strip().lower()
+    user = await db.users.find_one({"email": email, "role": "student"})
     if not user:
         raise HTTPException(status_code=404, detail="Student not found")
 
