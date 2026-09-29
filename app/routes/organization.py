@@ -17,6 +17,7 @@ from app.services.student_accounts import (
     create_pending_student, generate_password, generate_username, official_name,
 )
 from app.services.results_visibility import results_visible
+from app.services.email_prefs import should_send, unsubscribe_url
 from app.services.quiz_schedule import (
     org_students_by_quiz, org_students_for_quiz, parse_utc, utc_iso,
 )
@@ -626,6 +627,9 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
         for s in recipients:
             if not s.get("email"):
                 continue
+            # A quiz notification is optional mail — honour an opt-out.
+            if not await should_send(s["email"], "notifications"):
+                continue
             try:
                 await asyncio.to_thread(
                     send_quiz_schedule_email,
@@ -636,6 +640,7 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
                     q_close,
                     org.get("organization_name"),
                     payload.timezone,
+                    unsubscribe_url(s["email"]),
                 )
                 notified += 1
             except Exception as exc:  # pragma: no cover

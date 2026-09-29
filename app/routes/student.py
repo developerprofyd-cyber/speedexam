@@ -28,6 +28,7 @@ from app.core.schooling import (
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
 from app.services.quiz_schedule import parse_utc, utc_iso
+from app.services.invoices import issue_invoice_and_notify
 from fastapi import Depends
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter, landscape
@@ -727,7 +728,7 @@ async def submit_payment_receipt(
     now = datetime.utcnow()
     admin_identity = admin.get("email") or admin.get("id")
 
-    receipt = await db.payments.insert_one({
+    payment_doc = {
         "payer_type": "student",
         "payer_id": str(student["_id"]),
         "student_id": student_id,
@@ -741,7 +742,9 @@ async def submit_payment_receipt(
         "uploaded_by": admin_identity,
         "created_at": now,
         "paid_at": now,
-    })
+    }
+    receipt = await db.payments.insert_one(payment_doc)
+    payment_doc["_id"] = receipt.inserted_id
 
     await db.users.update_one(
         {"student_id": student_id},
@@ -755,11 +758,23 @@ async def submit_payment_receipt(
         }},
     )
 
+    # An invoice needs an amount — without one there is nothing to bill. The
+    # portal makes the field required; an older client that omits it still
+    # records the payment, just without an invoice.
+    invoice = None
+    if amount:
+        invoice = await issue_invoice_and_notify(payment_doc)
+
     return {
-        "message": "Receipt recorded and access activated.",
+        "message": (
+            "Receipt recorded, access activated and the invoice emailed."
+            if invoice else
+            "Receipt recorded and access activated. No amount was given, so no invoice was issued."
+        ),
         "paid": True,
         "receipt_url": receipt_url,
         "receipt_id": str(receipt.inserted_id),
+        "invoice_number": (invoice or {}).get("invoice_number"),
     }
 
 

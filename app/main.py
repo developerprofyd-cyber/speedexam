@@ -33,6 +33,7 @@ from .routes.blogs import router as blogs_router
 from .routes.groups import router as groups_router
 from .routes.admin import router as admin_router
 from .routes.sessions import router as sessions_router
+from .routes.email_prefs import router as email_prefs_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -213,6 +214,7 @@ app.include_router(blogs_router)
 app.include_router(groups_router)
 app.include_router(admin_router)
 app.include_router(sessions_router)
+app.include_router(email_prefs_router)
 
 
 # ── Startup / Shutdown ────────────────────────────────────────────────────────

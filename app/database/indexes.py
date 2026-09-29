@@ -107,6 +107,13 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      [("payer_id", ASCENDING), ("payer_type", ASCENDING), ("status", ASCENDING)],
      {"name": "payer_id_1_payer_type_1_status_1"}),
 
+    # ── invoices ─────────────────────────────────────────────────────────────
+    # Listing a payer's invoices, and the "does this payment already have one"
+    # check that keeps issuing idempotent.
+    ("invoices", [("payer_id", ASCENDING), ("payer_type", ASCENDING)],
+     {"name": "payer_id_1_payer_type_1"}),
+    ("invoices", [("payment_id", ASCENDING)], {"name": "payment_id_1"}),
+
     # ── organizations ────────────────────────────────────────────────────────
     ("organizations", [("contact_email", ASCENDING)], {"name": "contact_email_1"}),
     ("organizations", [("code", ASCENDING)], {"name": "code_1"}),

@@ -21,16 +21,25 @@ receives  subscription_status: "active".
 """
 
 from datetime import datetime
+import asyncio
+import io
+import re
 
 import stripe as stripe_lib
 from bson import ObjectId
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from app.core.config import settings
 from app.core.email import send_payment_reminder_email
-from app.core.security import _decode_token, get_current_admin
+from app.services.email_prefs import should_send, unsubscribe_url
+from app.core.security import _decode_token, get_current_admin, get_current_user
 from app.database.mongodb import db
+from app.services.invoices import (
+    backfill_invoices_for_payer, backfill_missing_invoices, invoice_public,
+    issue_invoice_and_notify, render_invoice_pdf,
+)
 from app.models.payment import CreateCheckoutRequest
 from app.services.stripe_service import (
     all_pricing,
@@ -139,6 +148,10 @@ async def _mark_payment_paid(
         if seats > 0:
             update["$inc"] = {"seats_total": seats}
         await db.organizations.update_one({"_id": ObjectId(payer_id)}, update)
+
+    # Invoice + payment confirmation, with the PDF attached.
+    fresh = await db.payments.find_one({"stripe_session_id": payment["stripe_session_id"]})
+    await issue_invoice_and_notify(fresh or payment)
 
     return {
         "status": "paid",
@@ -256,12 +269,21 @@ async def send_unpaid_student_reminders(admin: dict = Depends(get_current_admin)
             results.append({"id": str(student["_id"]), "status": "missing_email"})
             continue
 
-        sent = send_payment_reminder_email(
-            to_email=email,
-            student_name=name,
-            amount=10.0,
-            currency="USD",
-            instructions_url=None,
+        # A reminder to buy is promotional mail: never send it to someone
+        # who has opted out, and always carry the unsubscribe link.
+        if not await should_send(email, "marketing"):
+            results.append({"id": str(student["_id"]), "email": email,
+                            "status": "unsubscribed", "sent": False})
+            continue
+
+        sent = await asyncio.to_thread(
+            send_payment_reminder_email,
+            email,
+            name,
+            10.0,
+            "USD",
+            None,
+            unsubscribe_url(email),
         )
         results.append({
             "id": str(student["_id"]),
@@ -650,3 +672,97 @@ async def payment_history(payer: dict = Depends(_get_current_payer)):
             "stripe_session_id": r.get("stripe_session_id"),
         })
     return out
+
+# ── Invoices ─────────────────────────────────────────────────────────────────
+# One invoice per paid payment, issued automatically when the payment lands.
+# Listed and downloaded from the payer's own billing page; admins can pull any
+# of them for support.
+
+@router.get("/invoices", summary="Invoices for the current payer")
+async def list_invoices(payer: dict = Depends(_get_current_payer)):
+    # Payments made before invoicing existed get their invoice the first time
+    # the payer looks, so nothing from the past is missing here.
+    await backfill_invoices_for_payer(payer["payer_type"], payer["payer_id"])
+
+    rows = (
+        await db.invoices.find({
+            "payer_id": payer["payer_id"],
+            "payer_type": payer["payer_type"],
+        })
+        .sort("issued_at", -1)
+        .to_list(length=500)
+    )
+    return [invoice_public(r) for r in rows]
+
+
+@router.get("/invoices/{invoice_id}/pdf", summary="Download one invoice as a PDF")
+async def download_invoice(invoice_id: str, token: dict = Depends(get_current_user)):
+    if not ObjectId.is_valid(invoice_id):
+        raise HTTPException(status_code=400, detail="Invalid invoice id")
+
+    invoice = await db.invoices.find_one({"_id": ObjectId(invoice_id)})
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+
+    # An invoice is only for the party it was billed to — or an admin.
+    role = token.get("role")
+    if role != "admin":
+        owner_id = (
+            token.get("organization_id") if role == "organization" else token.get("user_id")
+        )
+        if not owner_id or str(invoice.get("payer_id")) != str(owner_id):
+            raise HTTPException(status_code=403, detail="This invoice isn't yours")
+
+    pdf = render_invoice_pdf(invoice)
+    number = invoice.get("invoice_number") or invoice_id
+    return StreamingResponse(
+        io.BytesIO(pdf),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="invoice-{number}.pdf"'},
+    )
+
+
+@router.get("/admin/invoices", summary="Every invoice, for the admin portal")
+async def admin_list_invoices(
+    admin: dict = Depends(get_current_admin),
+    search: str | None = Query(None, description="matches invoice number, name or email"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+):
+    """Who paid, what for and when — each row downloadable as its PDF."""
+    # Payments that predate invoicing get theirs here, so the admin sees every
+    # payment ever taken rather than only the customers who happened to visit
+    # their own billing page.
+    await backfill_missing_invoices()
+
+    query: dict = {}
+    if search and search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [
+            {"invoice_number": rx},
+            {"email": rx},
+            {"bill_to.name": rx},
+            {"bill_to.email": rx},
+        ]
+
+    total = await db.invoices.count_documents(query)
+    rows = (
+        await db.invoices.find(query)
+        .sort("issued_at", -1)
+        .skip(skip)
+        .limit(limit)
+        .to_list(length=limit)
+    )
+
+    items = []
+    for r in rows:
+        bill = r.get("bill_to") or {}
+        items.append({
+            **invoice_public(r),
+            "payer_type": r.get("payer_type"),
+            "payer_name": bill.get("name"),
+            "payer_email": bill.get("email") or r.get("email"),
+            "payment_reference": r.get("payment_reference"),
+        })
+
+    return {"items": items, "total": total, "skip": skip, "limit": limit}

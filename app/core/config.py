@@ -80,6 +80,40 @@ class Settings(BaseSettings):
     DOCS_USERNAME: str = "admin"
     DOCS_PASSWORD: Optional[str] = None
 
+    # ── Invoicing ────────────────────────────────────────────────────────────
+    # The seller block printed on every invoice. Set these in .env to the
+    # business's registered details before invoicing real customers — they
+    # are what makes the document usable as a record for the buyer.
+    COMPANY_LEGAL_NAME: str = "Quest X"
+    COMPANY_ADDRESS_LINE1: Optional[str] = None
+    COMPANY_ADDRESS_LINE2: Optional[str] = None
+    COMPANY_CITY: Optional[str] = None
+    COMPANY_STATE: Optional[str] = None
+    COMPANY_POSTAL_CODE: Optional[str] = None
+    COMPANY_COUNTRY: str = "United States"
+    # Employer Identification Number, printed as "Tax ID (EIN)".
+    COMPANY_TAX_ID: Optional[str] = None
+    COMPANY_EMAIL: Optional[str] = None
+    COMPANY_WEBSITE: str = "questxquiz.com"
+    # Where replies and unsubscribe-by-email requests go. Falls back to
+    # COMPANY_EMAIL when blank.
+    SUPPORT_REPLY_TO: Optional[str] = None
+
+    # Absolute path to the logo printed on invoices. Blank uses the one
+    # bundled at app/assets/invoice-logo.png.
+    COMPANY_LOGO_PATH: Optional[str] = None
+
+    INVOICE_NUMBER_PREFIX: str = "QX"
+    # US sales tax is state-level and depends on nexus and on whether the
+    # state taxes digital/educational services — an accountant's call, not a
+    # default we can guess. 0 prints an explicit "not collected" note.
+    INVOICE_TAX_PERCENT: float = 0.0
+    INVOICE_TAX_LABEL: str = "Sales tax"
+    # Printed on every invoice so a customer with a billing problem knows
+    # where to go.
+    INVOICE_REFUND_POLICY_URL: str = "https://questxquiz.com/refund-policy"
+    INVOICE_FOOTER_NOTE: Optional[str] = None
+
     class Config:
         env_file = ".env"
         # Allow Resend_API_KEY from .env to map to RESEND_API_KEY
