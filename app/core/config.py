@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     # Employer Identification Number, printed as "Tax ID (EIN)".
     COMPANY_TAX_ID: Optional[str] = None
     COMPANY_EMAIL: Optional[str] = None
+    COMPANY_PHONE: Optional[str] = None
     COMPANY_WEBSITE: str = "questxquiz.com"
     # Where replies and unsubscribe-by-email requests go. Falls back to
     # COMPANY_EMAIL when blank.

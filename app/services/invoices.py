@@ -83,6 +83,7 @@ def _seller_snapshot() -> dict:
         "country": settings.COMPANY_COUNTRY,
         "tax_id": settings.COMPANY_TAX_ID,
         "email": settings.COMPANY_EMAIL or settings.SES_FROM_EMAIL,
+        "phone": settings.COMPANY_PHONE,
         "website": settings.COMPANY_WEBSITE,
     }
 
@@ -328,7 +329,9 @@ def render_invoice_pdf(invoice: dict) -> bytes:
     # meta labels and values are one tight pair of columns, both flush right,
     # so they read as a block rather than drifting apart across the page.
     seller_bits = _address_lines(seller)
-    seller_bits += [c for c in [seller.get("email"), seller.get("website")] if c]
+    seller_bits += [
+        c for c in [seller.get("phone"), seller.get("email"), seller.get("website")] if c
+    ]
     if seller.get("tax_id"):
         seller_bits.append(f"Tax ID (EIN): {seller['tax_id']}")
 
