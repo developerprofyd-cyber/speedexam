@@ -286,7 +286,7 @@ def render_invoice_pdf(invoice: dict) -> bytes:
         leftMargin=0.7 * inch, rightMargin=0.7 * inch,
         topMargin=0.55 * inch, bottomMargin=0.6 * inch,
         title=f"Invoice {invoice.get('invoice_number', '')}",
-        author=(invoice.get("seller") or {}).get("name") or "Quest X",
+        author=settings.COMPANY_LEGAL_NAME or "Quest X",
         subject="Invoice",
     )
     content_width = doc.width
@@ -308,7 +308,13 @@ def render_invoice_pdf(invoice: dict) -> bytes:
                             alignment=TA_RIGHT, textColor=PAID_GREEN,
                             fontName="Helvetica-Bold")
 
-    seller = invoice.get("seller") or {}
+    # The seller block is read live from configuration rather than from the
+    # snapshot stored on the invoice, so changing COMPANY_* in .env updates
+    # every invoice, old ones included, the next time one is opened. The
+    # snapshot stays on the record as the audit trail of what was configured
+    # when it was issued.
+    seller = {**(invoice.get("seller") or {}),
+              **{k: v for k, v in _seller_snapshot().items() if v}}
     bill = invoice.get("bill_to") or {}
     currency = invoice.get("currency", "USD")
 
