@@ -89,6 +89,30 @@ must then expose the image objects through its bucket policy or CloudFront.
 Omit `REDIS_URL` entirely and the cache / shared rate-limit / shared lock are
 simply off — the app runs per-worker with a Mongo lock instead.
 
+### Chapter video delivery
+
+The uploader works without CDN and then publishes direct Spaces origin URLs.
+To enable CDN later, enable it for the bucket in the DigitalOcean control panel
+and set `S3_PUBLIC_BASE_URL` in `.env` to its edge hostname, for example
+`https://<bucket>.<region>.cdn.digitaloceanspaces.com`. Rerun the uploader to
+replace the URLs in the frontend manifest with CDN URLs. The Spaces CDN serves
+from nearby edge points of presence; it does not let you select individual
+countries. The storyline player reads the URLs from
+`frontend/quiz-system-frontend/lib/chapter-videos.json` and does not preload
+video data before playback.
+
+Run from the workspace root:
+
+```bash
+python backend/quiz-system-backend/scripts/upload_chapter_videos.py --dry-run
+python backend/quiz-system-backend/scripts/upload_chapter_videos.py
+```
+
+The script uploads chapters 1-8 to stable `chapter-videos/chapter-N.mp4` keys
+and writes the resulting URLs into the frontend manifest. The current source
+videos total about 829 MB; use an H.264/AAC transcode or adaptive HLS renditions
+if startup time or mobile data usage is a concern.
+
 ---
 
 ## 4. Web workers (gunicorn)
