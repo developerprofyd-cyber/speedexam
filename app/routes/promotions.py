@@ -7,6 +7,8 @@ Customer endpoints
 POST /promotions/quote            → live price for the billing page (coupon optional)
 GET  /promotions/referral/{code}  → public: is this referral link valid? (sign-up banner)
 GET  /promotions/coupon/{code}    → public: is this coupon valid for a new student? (QR sign-up)
+GET  /promotions/org-referral/{code} → public: is this school's referral link valid?
+GET  /promotions/org-referrals/me → organization: my link, schools referred, licences earned
 GET  /promotions/referrals/me     → student: my link, my friends, my refunds
 
 Admin endpoints (/admin/promotions/…)
@@ -23,14 +25,14 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pymongo.errors import DuplicateKeyError
 
-from app.core.security import get_current_admin, get_current_student
+from app.core.security import get_current_admin, get_current_org, get_current_student
 from app.database.mongodb import db
 from app.models.promotion import (
-    CouponCreate, CouponStatusUpdate, CouponUpdate, QuoteRequest,
+    CouponCreate, CouponStatusUpdate, CouponUpdate, OrgReferralSettingsUpdate, QuoteRequest,
     ReferralSettingsUpdate, WalletAdjust,
 )
 from app.routes.payments import _get_current_payer
-from app.services import referrals
+from app.services import org_referrals, referrals
 from app.services.quiz_schedule import utc_iso
 from app.services.promotions import (
     PromoError, audit, build_quote, check_public_coupon, coupon_state, describe_coupon,
@@ -170,6 +172,74 @@ async def check_coupon(code: str, scan: bool = Query(False, description="count a
     return await check_public_coupon(code, count_scan=scan)
 
 
+@router.get("/org-referral/{code}", summary="Public: check a school's referral link")
+async def check_org_referral(code: str):
+    program = await org_referrals.get_settings()
+    referrer = await org_referrals.find_referrer(code) if program["enabled"] else None
+    if not referrer:
+        return {"valid": False}
+    return {
+        "valid": True,
+        "code": referrer["org_referral_code"],
+        "referrer_name": referrer.get("name"),
+        "discount_percent": int(program["discount_percent"]),
+        "bonus_seats": int(program["referred_bonus_seats"]),
+    }
+
+
+@router.get("/org-referrals/me", summary="Organization: my referral link, schools and free licences")
+async def my_org_referrals(token: dict = Depends(get_current_org)):
+    org_id = token.get("organization_id")
+    if not org_id or not ObjectId.is_valid(org_id):
+        raise HTTPException(status_code=401, detail="Invalid token payload")
+    org = await db.organizations.find_one({"_id": ObjectId(org_id)})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    program = await org_referrals.get_settings()
+    needed = int(program["referrals_required"])
+    out: dict = {
+        "enabled": bool(program["enabled"]),
+        "eligible": org_referrals.can_refer(org),
+        "discount_percent": int(program["discount_percent"]),
+        "referred_bonus_seats": int(program["referred_bonus_seats"]),
+        "referrals_required": needed,
+        "reward_seats": int(program["reward_seats"]),
+        "code": None,
+        "link": None,
+        "schools": [],
+        "schools_joined": 0,
+        "schools_paid": 0,
+        "progress": 0,
+        "seats_earned": 0,
+        "rewards": [],
+    }
+    if out["eligible"] and out["enabled"]:
+        code = await org_referrals.ensure_code(org)
+        out["code"] = code
+        out["link"] = org_referrals.referral_link(code)
+
+    rows = await db.org_referrals.find({"referrer_org_id": org_id}).sort("signed_up_at", -1).to_list(length=500)
+    out["schools"] = [{
+        "name": r.get("referred_name") or "A school",
+        "status": "paid" if r.get("status") == "paid" else "joined",
+        "joined_at": _iso(r.get("signed_up_at")),
+        "paid_at": _iso(r.get("paid_at")),
+    } for r in rows]
+    out["schools_joined"] = len(rows)
+    out["schools_paid"] = sum(1 for r in rows if r.get("status") == "paid")
+    out["progress"] = min(needed, sum(1 for r in rows if r.get("status") == "paid" and not r.get("reward_id")))
+
+    rewards = await db.org_referral_rewards.find({"org_id": org_id}).sort("created_at", -1).to_list(length=200)
+    out["seats_earned"] = sum(int(r.get("seats") or 0) for r in rewards)
+    out["rewards"] = [{
+        "seats": int(r.get("seats") or 0),
+        "schools": r.get("schools"),
+        "created_at": _iso(r.get("created_at")),
+    } for r in rewards]
+    return out
+
+
 _TXN_LABELS = {
     "referral_refund": "Fee refunded",
     "payment": "Used toward Quest X access",
@@ -269,6 +339,10 @@ async def overview():
     ]).to_list(length=1)
     ref = refunds[0] if refunds else {}
 
+    org_seats = await db.org_referral_rewards.aggregate([
+        {"$group": {"_id": None, "seats": {"$sum": "$seats"}}},
+    ]).to_list(length=1)
+
     wallets = await db.users.aggregate([
         {"$match": {"wallet_balance_cents": {"$gt": 0}}},
         {"$group": {"_id": None, "cents": {"$sum": "$wallet_balance_cents"}}},
@@ -287,6 +361,10 @@ async def overview():
         "referral_refunded_total": int(ref.get("cents", 0) or 0) / 100,
         "wallet_outstanding": int((wallets[0] if wallets else {}).get("cents", 0) or 0) / 100,
         "settings": await referrals.get_settings(),
+        "org_referral_signups": await db.org_referrals.count_documents({}),
+        "org_referral_paid": await db.org_referrals.count_documents({"status": "paid"}),
+        "org_seats_awarded": int((org_seats[0] if org_seats else {}).get("seats", 0) or 0),
+        "org_settings": await org_referrals.get_settings(),
     }
 
 
@@ -580,6 +658,109 @@ async def list_referrers(search: str | None = Query(None)):
         term = search.strip().lower()
         items = [i for i in items if term in f"{i['name']} {i['email']} {i['code']}".lower()]
     return {"items": items, "total": len(items)}
+
+
+@admin_router.get("/org-referrals", summary="Every school that joined through another school's link")
+async def list_org_referrals(
+    search: str | None = Query(None),
+    status: str | None = Query(None, description="signed_up|paid"),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=1000),
+):
+    query: dict = {}
+    if status in ("signed_up", "paid"):
+        query["status"] = status
+    if search and search.strip():
+        rx = {"$regex": re.escape(search.strip()), "$options": "i"}
+        query["$or"] = [
+            {"referrer_name": rx}, {"referrer_email": rx},
+            {"referred_name": rx}, {"referred_email": rx}, {"code": rx},
+        ]
+    total = await db.org_referrals.count_documents(query)
+    rows = await db.org_referrals.find(query).sort("signed_up_at", -1).skip(skip).limit(limit).to_list(length=limit)
+    return {
+        "items": [{
+            "id": str(r["_id"]),
+            "code": r.get("code"),
+            "referrer_name": r.get("referrer_name"),
+            "referrer_email": r.get("referrer_email"),
+            "referred_name": r.get("referred_name"),
+            "referred_email": r.get("referred_email"),
+            "discount_percent": r.get("discount_percent"),
+            "status": r.get("status"),
+            "amount_paid": r.get("amount_paid"),
+            "seats_bought": r.get("seats_bought"),
+            "bonus_seats_received": r.get("bonus_seats_received"),
+            "promotion_used": r.get("promotion_used"),
+            "rewarded": bool(r.get("reward_id")),
+            "signed_up_at": _iso(r.get("signed_up_at")),
+            "paid_at": _iso(r.get("paid_at")),
+        } for r in rows],
+        "total": total,
+    }
+
+
+@admin_router.get("/org-referrers", summary="Organizations that refer other schools")
+async def list_org_referrers(search: str | None = Query(None)):
+    program = await org_referrals.get_settings()
+    needed = int(program["referrals_required"])
+    groups = await db.org_referrals.aggregate([
+        {"$group": {
+            "_id": "$referrer_org_id",
+            "joined": {"$sum": 1},
+            "paid": {"$sum": {"$cond": [{"$eq": ["$status", "paid"]}, 1, 0]}},
+            "unrewarded": {"$sum": {"$cond": [
+                {"$and": [{"$eq": ["$status", "paid"]}, {"$not": ["$reward_id"]}]}, 1, 0,
+            ]}},
+            "last": {"$max": "$signed_up_at"},
+        }},
+        {"$sort": {"last": -1}},
+    ]).to_list(length=2000)
+
+    ids = [ObjectId(g["_id"]) for g in groups if ObjectId.is_valid(str(g["_id"]))]
+    orgs = {str(o["_id"]): o for o in await db.organizations.find(
+        {"_id": {"$in": ids}}, {"name": 1, "contact_email": 1, "org_referral_code": 1},
+    ).to_list(length=len(ids) or 1)}
+    rewards = {r["_id"]: r for r in await db.org_referral_rewards.aggregate([
+        {"$group": {"_id": "$org_id", "count": {"$sum": 1}, "seats": {"$sum": "$seats"}}},
+    ]).to_list(length=5000)}
+
+    items = []
+    for g in groups:
+        o = orgs.get(str(g["_id"]), {})
+        rw = rewards.get(str(g["_id"]), {})
+        items.append({
+            "org_id": str(g["_id"]),
+            "name": o.get("name"),
+            "email": o.get("contact_email"),
+            "code": o.get("org_referral_code"),
+            "schools_joined": g["joined"],
+            "schools_paid": g["paid"],
+            "progress": min(needed, g["unrewarded"]),
+            "referrals_required": needed,
+            "rewards_given": int(rw.get("count", 0)),
+            "seats_earned": int(rw.get("seats", 0) or 0),
+            "last_signup_at": _iso(g.get("last")),
+        })
+    if search and search.strip():
+        term = search.strip().lower()
+        items = [i for i in items if term in f"{i['name']} {i['email']} {i['code']}".lower()]
+    return {"items": items, "total": len(items)}
+
+
+@admin_router.get("/org-settings", summary="School referral program settings")
+async def get_org_referral_settings():
+    return await org_referrals.get_settings()
+
+
+@admin_router.put("/org-settings", summary="Change the school referral program settings")
+async def update_org_referral_settings(body: OrgReferralSettingsUpdate, admin: dict = Depends(get_current_admin)):
+    before = await org_referrals.get_settings()
+    after = await org_referrals.save_settings(body.model_dump())
+    changed = {k: {"from": before[k], "to": after[k]} for k in after if before.get(k) != after[k]}
+    if changed:
+        await audit(admin, "school referral settings changed", details=changed)
+    return after
 
 
 @admin_router.post("/wallets/{user_id}/adjust", summary="Add to or take from a student's wallet")

@@ -40,7 +40,7 @@ from bson import ObjectId
 from pymongo import ReturnDocument
 
 from app.database.mongodb import db
-from app.services import referrals
+from app.services import org_referrals, referrals
 from app.services.stripe_service import get_price_for_country, seat_unit_price
 
 logger = logging.getLogger(__name__)
@@ -222,6 +222,8 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
         # Set when this student joined through a friend's link and hasn't paid
         # yet — their payment counts for the friend whichever discount is used.
         "referral_id": None,
+        # Same, for a school that joined through another school's link.
+        "org_referral_id": None,
         "wallet_balance_cents": 0,
         "wallet_applied_cents": 0,
         "total_cents": 0,
@@ -249,6 +251,15 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
 
     subtotal = quote["subtotal_cents"]
     student = None
+    referral_label = "Friend referral"
+    referral_bonus_seats = 0
+    if payer_type == "organization":
+        referral = await org_referrals.pending_referral_for(payer_id)
+        if referral:
+            quote["org_referral_id"] = str(referral["_id"])
+            quote["referral_discount_percent"] = int(referral.get("discount_percent") or 0)
+            referral_bonus_seats = int(referral.get("bonus_seats") or 0)
+            referral_label = "School referral"
     if payer_type == "student":
         student = await db.users.find_one({"_id": _oid(payer_id)}) or {}
         quote["signup_coupon"] = student.get("signup_coupon")
@@ -274,20 +285,24 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
             "discount_cents": discount,
             "bonus_seats": bonus,
         }
-        if quote["referral_discount_percent"]:
+        if quote["referral_discount_percent"] or referral_bonus_seats:
             quote["notes"].append(
                 "Only one discount can be used per payment — your coupon replaces the referral discount."
             )
-    elif quote["referral_discount_percent"]:
+    elif quote["referral_discount_percent"] or referral_bonus_seats:
         pct = quote["referral_discount_percent"]
+        perks = [p for p in [
+            f"{pct}% off" if pct else None,
+            f"{referral_bonus_seats} free licence{'s' if referral_bonus_seats != 1 else ''}" if referral_bonus_seats else None,
+        ] if p]
         quote["promotion"] = {
             "kind": "referral",
             "code": referral.get("code"),
-            "label": f"Friend referral ({pct}% off)",
-            "discount_type": "percent",
-            "value": pct,
+            "label": f"{referral_label} ({' + '.join(perks)})",
+            "discount_type": "percent" if pct else "bonus_seats",
+            "value": pct or referral_bonus_seats,
             "discount_cents": min(subtotal, round(subtotal * pct / 100)),
-            "bonus_seats": 0,
+            "bonus_seats": referral_bonus_seats,
         }
 
     after_discount = subtotal - (quote["promotion"] or {}).get("discount_cents", 0)
@@ -332,6 +347,7 @@ def quote_public(quote: dict) -> dict:
     if promo:
         out["promotion"] = {k: v for k, v in promo.items() if k != "coupon_id"}
     out.pop("referral_id", None)
+    out.pop("org_referral_id", None)
     return out
 
 
@@ -548,7 +564,7 @@ async def on_payment_paid(payment: dict) -> None:
     """
     promo = payment.get("promotion") or {}
     wallet_cents = int(payment.get("wallet_applied_cents") or 0)
-    if not promo and not wallet_cents and not payment.get("referral_id"):
+    if not promo and not wallet_cents and not payment.get("referral_id") and not payment.get("org_referral_id"):
         return
 
     if promo.get("kind") == "coupon" and promo.get("redemption_id"):
@@ -559,6 +575,9 @@ async def on_payment_paid(payment: dict) -> None:
 
     if payment.get("referral_id"):
         await referrals.referral_paid(payment["referral_id"], payment)
+
+    if payment.get("org_referral_id"):
+        await org_referrals.referral_paid(payment["org_referral_id"], payment)
 
 
 # ── Admin audit ──────────────────────────────────────────────────────────────

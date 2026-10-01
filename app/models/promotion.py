@@ -88,6 +88,17 @@ class ReferralSettingsUpdate(BaseModel):
     max_refunds_per_student: int = Field(1, ge=1, le=100)
 
 
+class OrgReferralSettingsUpdate(BaseModel):
+    enabled: bool = True
+    # Free licences for the new school, added to its first purchase.
+    referred_bonus_seats: int = Field(5, ge=0, le=10000)
+    # Optional % off the new school's first licence purchase.
+    discount_percent: int = Field(0, ge=0, le=100)
+    # Paid schools needed for each reward, and the free licences it gives.
+    referrals_required: int = Field(1, ge=1, le=100)
+    reward_seats: int = Field(5, ge=0, le=10000)
+
+
 class WalletAdjust(BaseModel):
     amount: float = Field(..., description="Dollars; negative to deduct")
     note: str = Field(..., min_length=1, max_length=200)

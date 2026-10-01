@@ -132,6 +132,10 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      {"name": "user_id_1_created_at_-1"}),
     ("wallet_transactions", [("payment_id", ASCENDING)], {"name": "payment_id_1"}),
     ("promotion_audit", [("created_at", DESCENDING)], {"name": "created_at_-1"}),
+    ("org_referrals", [("referrer_org_id", ASCENDING), ("status", ASCENDING)],
+     {"name": "referrer_org_id_1_status_1"}),
+    ("org_referrals", [("signed_up_at", DESCENDING)], {"name": "signed_up_at_-1"}),
+    ("org_referral_rewards", [("org_id", ASCENDING)], {"name": "org_id_1"}),
     ("promotion_audit", [("coupon_id", ASCENDING)], {"name": "coupon_id_1"}),
 
     # ── organizations ────────────────────────────────────────────────────────
@@ -173,6 +177,11 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      {"name": "uniq_referral_code", "unique": True,
       "partialFilterExpression": {"referral_code": {"$type": "string"}}}),
     ("referrals", [("referred_id", ASCENDING)], {"name": "uniq_referred_id", "unique": True}),
+    ("organizations", [("org_referral_code", ASCENDING)],
+     {"name": "uniq_org_referral_code", "unique": True,
+      "partialFilterExpression": {"org_referral_code": {"$type": "string"}}}),
+    ("org_referrals", [("referred_org_id", ASCENDING)],
+     {"name": "uniq_referred_org_id", "unique": True}),
 
     # ── signup_attempts ──────────────────────────────────────────────────────
     # Guess counters / resend cooldowns for signup codes; Mongo deletes each

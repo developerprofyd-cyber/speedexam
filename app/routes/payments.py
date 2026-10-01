@@ -399,6 +399,7 @@ async def create_checkout(
         "promotion": promotion_record,
         "wallet_applied_cents": quote["wallet_applied_cents"],
         "referral_id": quote.get("referral_id"),
+        "org_referral_id": quote.get("org_referral_id"),
         "status": "pending",
         "created_at": datetime.utcnow(),
     }

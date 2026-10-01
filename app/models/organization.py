@@ -132,6 +132,8 @@ class OrganizationRegister(BaseModel):
     state: str
     address: str
     password: str
+    # From another school's link (/register?oref=CODE). Unknown codes are ignored.
+    referral_code: Optional[str] = Field(None, max_length=40)
 
     _validate_password = field_validator("password")(validate_new_password)
 

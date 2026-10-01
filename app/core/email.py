@@ -411,6 +411,35 @@ def send_referral_refund_email(
     )
 
 
+def send_org_referral_reward_email(
+    to_email: str,
+    organization_name: str,
+    seats: int,
+    schools: str,
+    referrals_url: str | None = None,
+):
+    """Sent when a school that joined through an organization's link pays."""
+    link = (
+        f'<p style="margin:24px 0;"><a href="{referrals_url}" '
+        'style="background:#7B2FBE;color:#fff;padding:12px 20px;border-radius:8px;'
+        'text-decoration:none;font-weight:bold;">See your referrals</a></p>'
+        if referrals_url else ""
+    )
+    inner = f"""
+        <p>Hi <strong>{html_escape(organization_name or 'there')}</strong>,</p>
+        <p><strong>{html_escape(schools)}</strong> joined Quest X with your referral
+           link — thank you for recommending us!</p>
+        <p>As a thank-you, <strong>{seats} free student licence{'s' if seats != 1 else ''}</strong>
+           {'have' if seats != 1 else 'has'} been added to your account, ready to assign to your students.</p>
+        {link}
+    """
+    return send_email(
+        to_email, f"{seats} free Quest X licences added to your account",
+        _shell("Free licences added 🎉", inner,
+               why="You are receiving this because a school signed up to Quest X with your referral link."),
+    )
+
+
 def send_email_with_attachment(
     to_email: str,
     subject: str,

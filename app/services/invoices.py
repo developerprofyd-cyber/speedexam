@@ -132,7 +132,15 @@ def _promotion_lines(payment: dict) -> list[dict]:
     lines = []
     promo = payment.get("promotion") or {}
     discount = int(promo.get("discount_cents") or 0)
-    if discount:
+    if discount and promo.get("bonus_seats") and promo.get("kind") == "referral":
+        # The bonus licences have their own line; this one is just the % off.
+        lines.append({
+            "description": f"School referral discount ({promo.get('value')}% off)" if promo.get("discount_type") == "percent" else "School referral discount",
+            "quantity": 1,
+            "unit_price": round(-discount / 100, 2),
+            "amount": round(-discount / 100, 2),
+        })
+    elif discount:
         lines.append({
             "description": promo.get("label") or "Discount",
             "quantity": 1,
@@ -170,9 +178,13 @@ def _line_items(payment: dict) -> list[dict]:
         }]
         bonus = int(payment.get("bonus_seats") or 0)
         if bonus:
-            code = (payment.get("promotion") or {}).get("code")
+            promo = payment.get("promotion") or {}
+            source = (
+                " (school referral)" if promo.get("kind") == "referral"
+                else f" (coupon {promo['code']})" if promo.get("code") else ""
+            )
             items.append({
-                "description": f"Bonus student licences{f' (coupon {code})' if code else ''}",
+                "description": f"Bonus student licences{source}",
                 "quantity": bonus,
                 "unit_price": 0.0,
                 "amount": 0.0,

@@ -25,6 +25,7 @@ from app.core.otp import check_code, clear_fields, issue_fields, new_code, recen
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
 from app.services.referrals import attach_on_signup as attach_referral_on_signup
 from app.services.promotions import attach_signup_coupon
+from app.services.org_referrals import attach_on_verify as attach_org_referral
 
 logger = logging.getLogger(__name__)
 
@@ -931,6 +932,9 @@ async def organization_register(org: OrganizationRegister):
         "address": org.address,
         "password": await asyncio.to_thread(hash_password, org.password),
     }
+    # Another school's link — linked up once this address is verified.
+    if org.referral_code and org.referral_code.strip():
+        profile["pending_org_referral_code"] = org.referral_code.strip().upper()
 
     # A repeat submission within the cooldown keeps the code already emailed
     # rather than sending another one.
@@ -995,6 +999,8 @@ async def organization_verify_otp(payload: OrganizationOTPVerify):
         {"_id": org["_id"]},
         {"$set": {"is_verified": True}, "$unset": clear_fields("otp")},
     )
+    # Signed up through another school's link → discount on first purchase.
+    await attach_org_referral(org)
 
     return {
         "message": "Organization verified successfully.",
