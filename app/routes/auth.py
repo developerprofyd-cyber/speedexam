@@ -23,6 +23,7 @@ from app.core.email import send_otp_email, send_student_welcome_email
 from app.core.config import settings
 from app.core.otp import check_code, clear_fields, issue_fields, new_code, recently_sent
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
+from app.services.referrals import attach_on_signup as attach_referral_on_signup
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +478,10 @@ async def complete_student_registration(payload: SignupComplete):
         # Two completions racing for the same address (unique index).
         raise HTTPException(status_code=400, detail="Student already exists")
     doc["_id"] = result.inserted_id
+
+    # Came through a friend's link → they get the referral discount at payment.
+    if payload.referral_code:
+        await attach_referral_on_signup(doc, payload.referral_code)
 
     return {
         "message": "Email verified successfully.",

@@ -140,18 +140,24 @@ def create_seat_checkout_session(
     quantity: int,
     payer_email: str,
     frontend_url: str,
+    total_cents: int | None = None,
+    promo_label: str | None = None,
+    bonus_seats: int = 0,
+    extra_metadata: dict | None = None,
 ) -> stripe.checkout.Session:
-    """Stripe Checkout for buying `quantity` student licences."""
+    """
+    Stripe Checkout for buying `quantity` student licences.
+
+    With a promotion, the order is charged as one line at `total_cents`, since
+    a discount on the whole order doesn't divide evenly into a per-seat price.
+    """
     unit_cents, discount_percent = seat_unit_price(quantity)
     name = "QuestX Student Licence"
     if discount_percent:
         name = f"{name} ({discount_percent}% volume discount)"
 
-    return stripe.checkout.Session.create(
-        mode="payment",
-        payment_method_types=["card"],
-        customer_email=payer_email,
-        line_items=[{
+    if total_cents is None and not promo_label:
+        line_item = {
             "price_data": {
                 "currency": DEFAULT_CURRENCY,
                 "product_data": {"name": name},
@@ -159,13 +165,37 @@ def create_seat_checkout_session(
             },
             "quantity": int(quantity),
             "adjustable_quantity": {"enabled": False},
-        }],
+        }
+    else:
+        seats = int(quantity) + int(bonus_seats or 0)
+        title = f"QuestX Student Licences × {seats}"
+        extras = [p for p in [
+            f"{discount_percent}% volume discount" if discount_percent else None,
+            promo_label,
+        ] if p]
+        if extras:
+            title += f" ({'; '.join(extras)})"
+        line_item = {
+            "price_data": {
+                "currency": DEFAULT_CURRENCY,
+                "product_data": {"name": title},
+                "unit_amount": int(total_cents if total_cents is not None else unit_cents * quantity),
+            },
+            "quantity": 1,
+        }
+
+    return stripe.checkout.Session.create(
+        mode="payment",
+        payment_method_types=["card"],
+        customer_email=payer_email,
+        line_items=[line_item],
         metadata={
             "payer_type": "organization",
             "payer_id": organization_id,
             "purchase_type": "seats",
             "seats": str(int(quantity)),
             "discount_percent": str(discount_percent),
+            **(extra_metadata or {}),
         },
         success_url=f"{frontend_url}/organization/billing?session_id={{CHECKOUT_SESSION_ID}}",
         cancel_url=f"{frontend_url}/organization/billing?cancelled=1",
@@ -182,6 +212,8 @@ def create_checkout_session(
     frontend_url: str,
     amount_cents: int | None = None,
     discount_percent: int = 0,
+    promo_label: str | None = None,
+    extra_metadata: dict | None = None,
 ) -> stripe.checkout.Session:
     """
     Build and return a Stripe Checkout Session.
@@ -200,6 +232,8 @@ def create_checkout_session(
     product_name = PRODUCT_NAME
     if discount_percent > 0:
         product_name = f"{PRODUCT_NAME} ({discount_percent}% school discount)"
+    if promo_label:
+        product_name = f"{PRODUCT_NAME} ({promo_label})"
 
     session = stripe.checkout.Session.create(
         mode="payment",
@@ -220,6 +254,7 @@ def create_checkout_session(
             "payer_id": payer_id,
             "country": country,
             "discount_percent": str(discount_percent),
+            **(extra_metadata or {}),
         },
         success_url=(
             f"{frontend_url}/payment/success?session_id={{CHECKOUT_SESSION_ID}}"

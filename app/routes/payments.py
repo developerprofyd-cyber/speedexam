@@ -21,8 +21,10 @@ receives  subscription_status: "active".
 """
 
 from datetime import datetime
+from uuid import uuid4
 import asyncio
 import io
+import logging
 import re
 
 import stripe as stripe_lib
@@ -41,17 +43,21 @@ from app.services.invoices import (
     issue_invoice_and_notify, render_invoice_pdf,
 )
 from app.models.payment import CreateCheckoutRequest
+from app.services.promotions import (
+    PromoError, attach_redemption, build_quote, on_payment_paid,
+    release_payer_reservations, release_redemption, reserve_coupon,
+)
 from app.services.stripe_service import (
     all_pricing,
     create_checkout_session,
     create_seat_checkout_session,
-    get_price_for_country,
     seat_quote,
-    seat_unit_price,
     verify_webhook,
 )
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
+
+logger = logging.getLogger(__name__)
 
 bearer_scheme = HTTPBearer()
 
@@ -152,6 +158,13 @@ async def _mark_payment_paid(
     # Invoice + payment confirmation, with the PDF attached.
     fresh = await db.payments.find_one({"stripe_session_id": payment["stripe_session_id"]})
     await issue_invoice_and_notify(fresh or payment)
+
+    # Coupon use, wallet and referral bookkeeping. The customer has paid, so
+    # a failure here is logged and never undoes their access.
+    try:
+        await on_payment_paid(fresh or payment)
+    except Exception:  # noqa: BLE001
+        logger.exception("Promotion bookkeeping failed for %s", payment.get("stripe_session_id"))
 
     return {
         "status": "paid",
@@ -309,133 +322,187 @@ async def create_checkout(
 
     - Country is taken from the payer's profile.
     - Optionally, the frontend can pass `country` in the request body to override.
-    - Returns `{ checkout_url }` — redirect the user to this URL.
+    - `code` applies a coupon. Students who joined through a friend's link get
+      the referral discount instead when no coupon is given — never both.
+    - Returns `{ checkout_url }` — redirect the user to this URL. When
+      discounts bring the price to zero there is nothing to charge: access is
+      granted straight away and the URL is the success page.
     """
     payer_type = payer["payer_type"]
     payer_id = payer["payer_id"]
+    quantity = None
 
-    # ── Organizations: buy student licences (seats) ──────────────────────────
-    # Seats ARE the subscription. Orgs can top up any time.
     if payer_type == "organization":
+        # Seats ARE the subscription. Orgs can top up any time.
         quantity = int(body.quantity or 0)
         if quantity < 1:
             raise HTTPException(
                 status_code=400,
                 detail="Specify how many student licences to buy (quantity >= 1).",
             )
+    else:
+        # Resolve country: body override → profile → error
+        country = body.country or payer.get("country")
+        if not country:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Country not found on your profile. "
+                    "Please provide 'country' in the request body."
+                ),
+            )
+        payer = {**payer, "country": country}
 
-        unit_cents, discount_percent = seat_unit_price(quantity)
-        total_cents = unit_cents * quantity
+        # Prevent duplicate active subscriptions
+        existing_paid = await db.payments.find_one({
+            "payer_id": payer_id,
+            "payer_type": payer_type,
+            "status": "paid",
+        })
+        if existing_paid:
+            raise HTTPException(
+                status_code=409,
+                detail="A paid subscription already exists for this account.",
+            )
 
-        try:
+    # Price it server-side — the same quote the billing page showed.
+    await release_payer_reservations(payer_type, payer_id)
+    try:
+        quote = await build_quote(payer, body.code, quantity)
+        redemption = await reserve_coupon(quote, payer)
+    except PromoError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    promo = quote["promotion"]
+    promotion_record = None
+    if promo:
+        promotion_record = {
+            k: promo.get(k) for k in (
+                "kind", "code", "name", "label", "discount_type", "value",
+                "discount_cents", "bonus_seats", "coupon_id",
+            )
+        }
+        if redemption:
+            promotion_record["redemption_id"] = str(redemption["_id"])
+    bonus_seats = int((promo or {}).get("bonus_seats") or 0)
+    total_cents = quote["total_cents"]
+    currency = quote["currency"]
+
+    record: dict = {
+        "payer_type": payer_type,
+        "payer_id": payer_id,
+        "email": payer["email"],
+        "currency": currency,
+        "amount": total_cents / 100,
+        "amount_cents": total_cents,
+        "subtotal_cents": quote["subtotal_cents"],
+        "promotion": promotion_record,
+        "wallet_applied_cents": quote["wallet_applied_cents"],
+        "referral_id": quote.get("referral_id"),
+        "status": "pending",
+        "created_at": datetime.utcnow(),
+    }
+    if payer_type == "organization":
+        unit_cents = quote["base_unit_cents"]
+        record.update({
+            "purchase_type": "seats",
+            "seats": quantity + bonus_seats,
+            "paid_seats": quantity,
+            "bonus_seats": bonus_seats,
+            "unit_amount": unit_cents / 100,
+            "unit_amount_cents": unit_cents,
+            "discount_percent": quote["volume_discount_percent"],
+        })
+    else:
+        record.update({
+            "country": payer["country"],
+            "discount_percent": 0,
+            "original_amount_cents": quote["subtotal_cents"],
+            "student_count": None,
+        })
+
+    success_base = (
+        f"{settings.FRONTEND_URL}/organization/billing"
+        if payer_type == "organization"
+        else f"{settings.FRONTEND_URL}/payment/success"
+    )
+
+    # ── Fully covered by discounts: nothing to charge ────────────────────────
+    if total_cents == 0:
+        session_id = f"free_{uuid4().hex}"
+        record.update({"stripe_session_id": session_id, "free_checkout": True})
+        result = await db.payments.insert_one(record)
+        record["_id"] = result.inserted_id
+        if redemption:
+            await attach_redemption(
+                redemption["_id"], payment_id=str(result.inserted_id), stripe_session_id=session_id,
+            )
+        await _mark_payment_paid(
+            record, payer_type=payer_type, payer_id=payer_id, amount_total=0, currency=currency,
+        )
+        return {
+            "checkout_url": f"{success_base}?session_id={session_id}",
+            "session_id": session_id,
+            "free": True,
+            "amount": 0,
+            "currency": currency,
+            "seats": record.get("seats"),
+        }
+
+    # ── Stripe Checkout ──────────────────────────────────────────────────────
+    promo_label = (promo or {}).get("label")
+    extra_metadata = {"promo_code": promo["code"]} if promo and promo.get("code") else {}
+    try:
+        if payer_type == "organization":
             session = create_seat_checkout_session(
                 organization_id=payer_id,
                 quantity=quantity,
                 payer_email=payer["email"],
                 frontend_url=settings.FRONTEND_URL,
+                total_cents=total_cents if promo else None,
+                promo_label=promo_label,
+                bonus_seats=bonus_seats,
+                extra_metadata=extra_metadata,
             )
-        except stripe_lib.error.StripeError as exc:
-            raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
-
-        await db.payments.insert_one({
-            "payer_type": "organization",
-            "payer_id": payer_id,
-            "email": payer["email"],
-            "purchase_type": "seats",
-            "seats": quantity,
-            "currency": "USD",
-            "unit_amount": unit_cents / 100,
-            "unit_amount_cents": unit_cents,
-            "amount": total_cents / 100,
-            "amount_cents": total_cents,
-            "discount_percent": discount_percent,
-            "stripe_session_id": session.id,
-            "status": "pending",
-            "created_at": datetime.utcnow(),
-        })
-
-        return {
-            "checkout_url": session.url,
-            "session_id": session.id,
-            "seats": quantity,
-            "unit_amount": unit_cents / 100,
-            "amount": total_cents / 100,
-            "currency": "USD",
-            "discount_percent": discount_percent,
-        }
-
-    # ── Solo students: fixed one-time access fee ─────────────────────────────
-    # Resolve country: body override → profile → error
-    country = body.country or payer.get("country")
-    if not country:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Country not found on your profile. "
-                "Please provide 'country' in the request body."
-            ),
-        )
-
-    # Base price is fixed at $10 USD for all countries
-    amount_cents, currency, _ = get_price_for_country(country)
-    discount_percent = 0
-    student_count = None
-
-    # Prevent duplicate active subscriptions
-
-    existing_paid = await db.payments.find_one({
-        "payer_id": payer_id,
-        "payer_type": payer_type,
-        "status": "paid",
-    })
-    if existing_paid:
-        raise HTTPException(
-            status_code=409,
-            detail="A paid subscription already exists for this account.",
-        )
-
-    # Create Stripe session
-    try:
-        session = create_checkout_session(
-            payer_type=payer_type,
-            payer_id=payer_id,
-            country=country,
-            payer_email=payer["email"],
-            frontend_url=settings.FRONTEND_URL,
-            amount_cents=amount_cents,
-            discount_percent=discount_percent,
-        )
+        else:
+            session = create_checkout_session(
+                payer_type=payer_type,
+                payer_id=payer_id,
+                country=payer["country"],
+                payer_email=payer["email"],
+                frontend_url=settings.FRONTEND_URL,
+                amount_cents=total_cents,
+                promo_label=promo_label,
+                extra_metadata=extra_metadata,
+            )
     except stripe_lib.error.StripeError as exc:
+        if redemption:
+            await release_redemption(redemption["_id"])
         raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
 
-    # Persist a pending payment record
-    await db.payments.insert_one({
-        "payer_type": payer_type,
-        "payer_id": payer_id,
-        "email": payer["email"],
-        "country": country,
-        "currency": currency,
-        "amount": amount_cents / 100,
-        "amount_cents": amount_cents,
-        "discount_percent": discount_percent,
-        "original_amount_cents": get_price_for_country(country)[0],
-        "student_count": student_count,
-        "stripe_session_id": session.id,
-        "status": "pending",
-        "created_at": datetime.utcnow(),
-    })
+    record["stripe_session_id"] = session.id
+    result = await db.payments.insert_one(record)
+    if redemption:
+        await attach_redemption(
+            redemption["_id"], payment_id=str(result.inserted_id), stripe_session_id=session.id,
+        )
 
     response = {
         "checkout_url": session.url,
         "session_id": session.id,
-        "amount": amount_cents / 100,
+        "amount": total_cents / 100,
         "currency": currency.upper(),
-        "country": country,
     }
-    if discount_percent > 0:
-        response["discount_percent"] = discount_percent
-        response["student_count"] = student_count
-        response["original_amount"] = get_price_for_country(country)[0] / 100
+    if payer_type == "organization":
+        response.update({
+            "seats": record["seats"],
+            "unit_amount": record["unit_amount"],
+            "discount_percent": record["discount_percent"],
+        })
+    else:
+        response["country"] = payer["country"]
+    if promo:
+        response["promotion"] = promo_label
     return response
 
 
@@ -667,6 +734,9 @@ async def payment_history(payer: dict = Depends(_get_current_payer)):
             "amount": r.get("amount_total") or r.get("amount"),
             "currency": (r.get("currency") or "USD").upper(),
             "discount_percent": r.get("discount_percent", 0),
+            "promotion": (r.get("promotion") or {}).get("label"),
+            "discount": ((r.get("promotion") or {}).get("discount_cents") or 0) / 100,
+            "bonus_seats": r.get("bonus_seats") or 0,
             "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
             "paid_at": r["paid_at"].isoformat() if r.get("paid_at") else None,
             "stripe_session_id": r.get("stripe_session_id"),

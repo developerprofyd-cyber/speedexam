@@ -115,6 +115,25 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      {"name": "payer_id_1_payer_type_1"}),
     ("invoices", [("payment_id", ASCENDING)], {"name": "payment_id_1"}),
 
+    # ── promotions ───────────────────────────────────────────────────────────
+    # Per-coupon usage pages, a payer's own uses (per-account limit), and the
+    # payer's unfinished checkouts released when a new one starts.
+    ("coupon_redemptions", [("coupon_id", ASCENDING), ("created_at", DESCENDING)],
+     {"name": "coupon_id_1_created_at_-1"}),
+    ("coupon_redemptions",
+     [("payer_id", ASCENDING), ("payer_type", ASCENDING), ("status", ASCENDING)],
+     {"name": "payer_id_1_payer_type_1_status_1"}),
+    ("coupon_redemptions", [("status", ASCENDING), ("created_at", ASCENDING)],
+     {"name": "status_1_created_at_1"}),
+    ("referrals", [("referrer_id", ASCENDING), ("status", ASCENDING)],
+     {"name": "referrer_id_1_status_1"}),
+    ("referrals", [("signed_up_at", DESCENDING)], {"name": "signed_up_at_-1"}),
+    ("wallet_transactions", [("user_id", ASCENDING), ("created_at", DESCENDING)],
+     {"name": "user_id_1_created_at_-1"}),
+    ("wallet_transactions", [("payment_id", ASCENDING)], {"name": "payment_id_1"}),
+    ("promotion_audit", [("created_at", DESCENDING)], {"name": "created_at_-1"}),
+    ("promotion_audit", [("coupon_id", ASCENDING)], {"name": "coupon_id_1"}),
+
     # ── organizations ────────────────────────────────────────────────────────
     ("organizations", [("contact_email", ASCENDING)], {"name": "contact_email_1"}),
     ("organizations", [("code", ASCENDING)], {"name": "code_1"}),
@@ -146,6 +165,14 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     ("submissions", [("student_id", ASCENDING), ("quiz_id", ASCENDING)],
      {"name": "uniq_student_quiz", "unique": True,
       "partialFilterExpression": {"student_id": {"$type": "string"}}}),
+
+    # One coupon per code, one referral code per student, and a friend can
+    # only be referred once.
+    ("coupons", [("code", ASCENDING)], {"name": "uniq_code", "unique": True}),
+    ("users", [("referral_code", ASCENDING)],
+     {"name": "uniq_referral_code", "unique": True,
+      "partialFilterExpression": {"referral_code": {"$type": "string"}}}),
+    ("referrals", [("referred_id", ASCENDING)], {"name": "uniq_referred_id", "unique": True}),
 
     # ── signup_attempts ──────────────────────────────────────────────────────
     # Guess counters / resend cooldowns for signup codes; Mongo deletes each

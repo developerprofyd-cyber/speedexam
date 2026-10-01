@@ -123,23 +123,61 @@ async def _bill_to(payment: dict) -> dict:
     }
 
 
+def _promotion_lines(payment: dict) -> list[dict]:
+    """Coupon / referral discount and wallet credit, as negative lines.
+
+    Together with the full-price line above them they add up to what was
+    actually charged.
+    """
+    lines = []
+    promo = payment.get("promotion") or {}
+    discount = int(promo.get("discount_cents") or 0)
+    if discount:
+        lines.append({
+            "description": promo.get("label") or "Discount",
+            "quantity": 1,
+            "unit_price": round(-discount / 100, 2),
+            "amount": round(-discount / 100, 2),
+        })
+    wallet = int(payment.get("wallet_applied_cents") or 0)
+    if wallet:
+        lines.append({
+            "description": "Account credit applied",
+            "quantity": 1,
+            "unit_price": round(-wallet / 100, 2),
+            "amount": round(-wallet / 100, 2),
+        })
+    return lines
+
+
 def _line_items(payment: dict) -> list[dict]:
     purchase_type = payment.get("purchase_type") or "subscription"
     amount = float(payment.get("amount_total") or payment.get("amount") or 0)
+    promoted = bool(payment.get("promotion") or payment.get("wallet_applied_cents"))
 
     if purchase_type == "seats":
-        qty = int(payment.get("seats") or 1)
+        qty = int(payment.get("paid_seats") or payment.get("seats") or 1)
         unit = float(payment.get("unit_amount") or (amount / qty if qty else amount))
         description = "Quest X student licence — 1 year access per student"
         discount = int(payment.get("discount_percent") or 0)
         if discount:
             description += f" (volume discount {discount}% applied)"
-        return [{
+        items = [{
             "description": description,
             "quantity": qty,
             "unit_price": round(unit, 2),
             "amount": round(unit * qty, 2),
         }]
+        bonus = int(payment.get("bonus_seats") or 0)
+        if bonus:
+            code = (payment.get("promotion") or {}).get("code")
+            items.append({
+                "description": f"Bonus student licences{f' (coupon {code})' if code else ''}",
+                "quantity": bonus,
+                "unit_price": 0.0,
+                "amount": 0.0,
+            })
+        return items + _promotion_lines(payment)
 
     if purchase_type == "manual_receipt":
         return [{
@@ -148,6 +186,15 @@ def _line_items(payment: dict) -> list[dict]:
             "unit_price": round(amount, 2),
             "amount": round(amount, 2),
         }]
+
+    if promoted and payment.get("subtotal_cents") is not None:
+        full = int(payment["subtotal_cents"]) / 100
+        return [{
+            "description": "Quest X annual student access — 1 year",
+            "quantity": 1,
+            "unit_price": round(full, 2),
+            "amount": round(full, 2),
+        }] + _promotion_lines(payment)
 
     return [{
         "description": "Quest X annual student access — 1 year",
@@ -160,6 +207,8 @@ def _line_items(payment: dict) -> list[dict]:
 def _payment_method(payment: dict) -> tuple[str, str | None]:
     if payment.get("purchase_type") == "manual_receipt":
         return "Offline payment recorded by Quest X administrator", payment.get("note")
+    if payment.get("free_checkout"):
+        return "No charge — fully covered by discount", None
     if payment.get("stripe_session_id"):
         return "Card payment via Stripe", payment.get("stripe_session_id")
     return "Card payment", None
@@ -235,7 +284,9 @@ def invoice_public(invoice: dict) -> dict:
 
 def _money(value, currency: str = "USD") -> str:
     symbol = "$" if currency.upper() == "USD" else ""
-    return f"{symbol}{float(value or 0):,.2f} {currency.upper()}".strip()
+    value = float(value or 0)
+    sign = "-" if value < 0 else ""
+    return f"{sign}{symbol}{abs(value):,.2f} {currency.upper()}".strip()
 
 
 def _address_lines(block: dict) -> list[str]:

@@ -2,7 +2,7 @@ from datetime import date as DateType, time as TimeType, datetime as DateTimeTyp
 import re
 import unicodedata
 
-from pydantic import ConfigDict, BaseModel, EmailStr, field_validator, model_validator
+from pydantic import ConfigDict, BaseModel, EmailStr, Field, field_validator, model_validator
 from typing import Optional
 from app.core.schooling import normalize_country, normalize_school_level, extract_level
 
@@ -242,6 +242,8 @@ class SignupComplete(BaseModel):
     verification_token: str
     otp: str
     profile: UserCreate
+    # From a friend's link (/register?ref=CODE). Unknown codes are ignored.
+    referral_code: Optional[str] = Field(None, max_length=40)
 
 
 class OTPVerify(BaseModel):

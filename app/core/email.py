@@ -382,6 +382,35 @@ def send_payment_reminder_email(
     return send_email(to_email, subject, html_body, unsubscribe_url=unsubscribe_url)
 
 
+def send_referral_refund_email(
+    to_email: str,
+    student_name: str,
+    amount: float,
+    friends: int,
+    referrals_url: str | None = None,
+):
+    """Sent when enough friends joined through a student's link."""
+    link = (
+        f'<p style="margin:24px 0;"><a href="{referrals_url}" '
+        'style="background:#7B2FBE;color:#fff;padding:12px 20px;border-radius:8px;'
+        'text-decoration:none;font-weight:bold;">See your referrals</a></p>'
+        if referrals_url else ""
+    )
+    inner = f"""
+        <p>Hi <strong>{html_escape(student_name or 'there')}</strong>,</p>
+        <p>{friends} friends have joined Quest X with your link — thank you for
+           spreading the word!</p>
+        <p>As promised, your fee of <strong>${amount:,.2f}</strong> has been
+           refunded to your Quest X wallet.</p>
+        {link}
+    """
+    return send_email(
+        to_email, "Your Quest X fee has been refunded",
+        _shell("Your fee has been refunded 🎉", inner,
+               why="You are receiving this because friends signed up to Quest X with your referral link."),
+    )
+
+
 def send_email_with_attachment(
     to_email: str,
     subject: str,

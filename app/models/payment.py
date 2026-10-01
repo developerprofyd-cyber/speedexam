@@ -17,6 +17,8 @@ class CreateCheckoutRequest(BaseModel):
     # country can be sent by the frontend or auto-detected from the profile
     country: Optional[str] = None
     quantity: Optional[int] = None
+    # Coupon code typed at checkout (optional).
+    code: Optional[str] = None
 
 
 class PricingEntry(BaseModel):
