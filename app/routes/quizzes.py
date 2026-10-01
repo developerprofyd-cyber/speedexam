@@ -27,6 +27,7 @@ from app.services.quiz_schedule import (
     overlay_student_window,
     org_assignment_access,
     parse_utc,
+    ensure_account_can_take_quizzes,
 )
 from app.core.config import settings
 
@@ -260,6 +261,10 @@ async def get_quiz(
         student = await db.users.find_one({"_id": ObjectId(token["user_id"]), "role": "student"})
         if not student:
             raise HTTPException(status_code=404, detail="Student not found")
+        # Same account check as starting the attempt — otherwise the details
+        # page and the intro video let a suspended student through, and they
+        # only hit the block on the very last screen.
+        ensure_account_can_take_quizzes(student)
         student_id = student["student_id"]
 
         student_org_id = student.get("organization_id")

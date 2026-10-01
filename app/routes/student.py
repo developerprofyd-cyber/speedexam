@@ -784,11 +784,11 @@ async def student_dashboard(student_id: str, token: dict = Depends(get_current_u
     )
 
     return {
-        "student_name": student["name"],
-        "student_type": student["student_type"],
+        "student_name": student.get("name"),
+        "student_type": student.get("student_type", "solo"),
         "quizzes_attempted": submissions,
         "available_quizzes": quizzes,
-        "status": student["status"]
+        "status": student.get("status", "active")
     }
 
 
@@ -1125,15 +1125,20 @@ async def dashboard(student_id: str, token: dict = Depends(get_current_user)):
         can_take_quizzes = student.get("licensed", True) is not False
     else:
         can_take_quizzes = subscription_status == "active"
+    # Same account rule the quiz start enforces, so the dashboard never offers
+    # a quiz the student will be refused at the last screen.
+    from app.services.quiz_schedule import account_blocked
+    if account_blocked(student):
+        can_take_quizzes = False
 
     return {
-        "student_name": student["name"],
-        "student_type": student["student_type"],
+        "student_name": student.get("name"),
+        "student_type": student.get("student_type", "solo"),
         "year_group": year_group,
         "level": level,
         "available_quizzes": available_quizzes,
         "quizzes_attempted": attempted,
-        "status": student["status"],
+        "status": student.get("status", "active"),
         "subscription_status": subscription_status,
         "can_take_quizzes": can_take_quizzes,
         # Org students need a licence from their school to open quizzes.

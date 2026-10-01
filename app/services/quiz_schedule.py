@@ -297,6 +297,32 @@ def overlay_student_window(quiz: dict, window: dict | None) -> dict:
 # this the answers may already be public (GET /quizzes/past).
 SUBMIT_GRACE = timedelta(minutes=2)
 
+# Account statuses that stop a student taking quizzes. "pending" is NOT one:
+# it only means the email address hasn't been confirmed, and with sign-in
+# verification switched off nothing ever moves an account out of it — a
+# licensed or paid student left "pending" (an older signup, or a school
+# adding an email to a username-only pupil) could never sit a quiz, and only
+# found out after the intro video.
+BLOCKED_STATUSES = ("suspended", "deleted")
+
+
+def account_blocked(student: dict) -> bool:
+    return student.get("status") in BLOCKED_STATUSES
+
+
+def ensure_account_can_take_quizzes(student: dict) -> None:
+    if account_blocked(student):
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "student_inactive",
+                "message": (
+                    "Your account is suspended, so you can't take quizzes right now. "
+                    "Please contact your school or Quest X support."
+                ),
+            },
+        )
+
 
 async def enforce_quiz_access(
     quiz: dict,
@@ -314,14 +340,7 @@ async def enforce_quiz_access(
       `enforce_close=False`, for resuming/submitting an attempt already under
       way) the quiz's own deadline must not have passed.
     """
-    if student.get("status", "active") != "active":
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "student_inactive",
-                "message": "This student account is not active.",
-            },
-        )
+    ensure_account_can_take_quizzes(student)
 
     access = await org_assignment_access(quiz, student)
     if access == "denied":

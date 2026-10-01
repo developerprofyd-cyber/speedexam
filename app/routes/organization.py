@@ -420,9 +420,12 @@ async def org_update_student(
             if clash:
                 raise HTTPException(status_code=400, detail="Another user already uses that email")
             update["email"] = new_email
-            # email changed → require re-verification on next login
-            update["is_verified"] = False
-            update["status"] = "pending"
+            # The school vouches for its own pupils' addresses (they're active
+            # from the moment they're added, with no code). This used to set
+            # status "pending" to force a re-verify at login — but sign-in
+            # verification is off, so the pupil was locked out of every quiz
+            # for good, licence or not. A username-only pupil who gets an email
+            # added is the common case.
 
     for field in ("year_group", "level", "country", "state", "city", "phone", "phone_number"):
         if field in data:

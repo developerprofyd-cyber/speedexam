@@ -296,11 +296,18 @@ def send_quiz_schedule_email(
     if closes_at:
         when += f"<p><strong>Closes:</strong> {_fmt_in_zone(closes_at, tz_name)}</p>"
     by = f" by {html_escape(organization_name)}" if organization_name else ""
+    login_url = f"{settings.FRONTEND_URL.rstrip('/')}/login"
     inner = f"""
         <p>Hi <strong>{html_escape(student_name or 'there')}</strong>,</p>
         <p>The quiz <strong>{html_escape(quiz_title)}</strong> has been scheduled{by}.</p>
         {when}
-        <p>Sign in to QuestX during this window to take the quiz.</p>
+        <p>Sign in to Quest X during this window to take the quiz.</p>
+        <p style="margin:24px 0;">
+            <a href="{html_escape(login_url)}"
+               style="background:#7B2FBE;color:#ffffff;padding:12px 22px;border-radius:8px;
+                      text-decoration:none;font-weight:bold;display:inline-block;">Sign in to take the quiz</a>
+        </p>
+        <p style="color:#888;font-size:12px;">Or open this link: {html_escape(login_url)}</p>
     """
     return send_email(
         to_email,

@@ -1,6 +1,8 @@
 # schemas/quiz.py
 
-from pydantic import BaseModel, Field, model_validator,EmailStr
+from datetime import datetime
+
+from pydantic import BaseModel, Field, field_validator, model_validator, EmailStr
 from typing import List, Literal, Optional
 
 
@@ -103,6 +105,35 @@ class QuizCreate(BaseModel):
 
     # All settings in one nested object
     settings: QuizSettings
+
+    @field_validator("access_opens", "access_closes")
+    @classmethod
+    def _require_timezone(cls, v: Optional[str]) -> Optional[str]:
+        """Times must say which timezone they're in ("...Z" or "+05:00").
+
+        A bare "2026-10-12T00:00:00" is read as UTC by the server but as local
+        time by the admin's browser — three competition quizzes saved that way
+        were set to open 5 hours later than the editor showed.
+        """
+        if v is None or not v.strip():
+            return None
+        text = v.strip()
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("Use an ISO date-time, e.g. 2026-10-11T19:00:00Z")
+        if parsed.tzinfo is None:
+            raise ValueError("The time must include a timezone, e.g. 2026-10-11T19:00:00Z")
+        return text
+
+    @model_validator(mode="after")
+    def _window_order(self):
+        if self.access_opens and self.access_closes:
+            opens = datetime.fromisoformat(self.access_opens.replace("Z", "+00:00"))
+            closes = datetime.fromisoformat(self.access_closes.replace("Z", "+00:00"))
+            if closes <= opens:
+                raise ValueError("The quiz must close after it opens.")
+        return self
 
 
 # ─── Response ──────────────────────────────────────────────────────────────────
