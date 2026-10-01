@@ -1,15 +1,16 @@
 """
 Database index definitions.
 
-Every entry here mirrors a query filter / sort that already exists in the
-codebase — creating these indexes changes performance only, never behaviour.
+Most entries mirror a query filter / sort that already exists in the
+codebase and change performance only. The uniqueness and TTL entries at the
+end also enforce behaviour (no duplicates; expiring rows).
 
 `create_index` is idempotent: if an equivalent index already exists Mongo does
 nothing, so this is safe to run on every startup and safe to run by hand.
 
-Nothing here is a UNIQUE index. The application already guards inserts with
-explicit `find_one` checks, and a unique index built on top of pre-existing
-duplicate data would fail. Adding uniqueness is a separate, deliberate step.
+The unique indexes at the end back up the routes' `find_one` checks, which
+can't stop two simultaneous requests. A unique index can't be built over
+existing duplicates; if that happens it is logged and the rest still apply.
 
 """
 
@@ -120,6 +121,37 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
 
     # ── notifications ────────────────────────────────────────────────────────
     ("notifications", [("student_id", ASCENDING)], {"name": "student_id_1"}),
+
+    # ── uniqueness ───────────────────────────────────────────────────────────
+    # The find_one-then-insert checks in the routes can't stop two requests
+    # that arrive together; these make the database refuse the second one
+    # (routes turn the DuplicateKeyError into a normal 400). Partial filters
+    # skip documents without the field (e.g. students with no email), and
+    # keep these distinct from the plain indexes above on the same keys.
+    # If existing data already holds duplicates, creation fails and is logged
+    # — clean the duplicates up and restart to enable it.
+    ("users", [("email", ASCENDING)],
+     {"name": "uniq_email", "unique": True,
+      "partialFilterExpression": {"email": {"$type": "string"}}}),
+    ("users", [("username", ASCENDING)],
+     {"name": "uniq_username", "unique": True,
+      "partialFilterExpression": {"username": {"$type": "string"}}}),
+    ("users", [("student_id", ASCENDING)],
+     {"name": "uniq_student_id", "unique": True,
+      "partialFilterExpression": {"student_id": {"$type": "string"}}}),
+    ("organizations", [("contact_email", ASCENDING)],
+     {"name": "uniq_contact_email", "unique": True,
+      "partialFilterExpression": {"contact_email": {"$type": "string"}}}),
+    # One submission per student per quiz.
+    ("submissions", [("student_id", ASCENDING), ("quiz_id", ASCENDING)],
+     {"name": "uniq_student_quiz", "unique": True,
+      "partialFilterExpression": {"student_id": {"$type": "string"}}}),
+
+    # ── signup_attempts ──────────────────────────────────────────────────────
+    # Guess counters / resend cooldowns for signup codes; Mongo deletes each
+    # row once expires_at passes.
+    ("signup_attempts", [("expires_at", ASCENDING)],
+     {"name": "expires_at_ttl", "expireAfterSeconds": 0}),
 ]
 
 

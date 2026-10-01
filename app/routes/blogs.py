@@ -6,7 +6,7 @@ import socket
 from datetime import datetime, timezone
 from pathlib import PurePath
 from urllib.parse import urlparse
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.request import HTTPRedirectHandler, Request as UrlRequest, build_opener
 from uuid import uuid4
 
 from bson import ObjectId
@@ -177,6 +177,11 @@ _EXT_BY_TYPE = {
 }
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("That URL redirects elsewhere — use the image's direct address")
+
+
 def _download_image_sync(url: str) -> tuple[bytes, str]:
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -193,7 +198,10 @@ def _download_image_sync(url: str) -> tuple[bytes, str]:
             raise ValueError("That URL points to a disallowed address")
 
     req = UrlRequest(url, headers={"User-Agent": "QuestX/1.0 (+blog image fetch)"})
-    with urlopen(req, timeout=10) as resp:  # noqa: S310 - scheme + host already validated
+    # Redirects are refused: the address check above only covers the first
+    # hop, and a redirect to e.g. 169.254.169.254 would skip it.
+    opener = build_opener(_NoRedirect)
+    with opener.open(req, timeout=10) as resp:  # noqa: S310 - scheme + host already validated
         ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype not in ALLOWED_IMAGE_TYPES:
             raise ValueError(f"URL is not a supported image ({ctype or 'unknown type'})")

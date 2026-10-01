@@ -94,11 +94,37 @@ async def update_session(
     if not update:
         raise HTTPException(status_code=400, detail="No changes supplied")
 
-    result = await db.registration_sessions.update_one(
+    current = await db.registration_sessions.find_one({"_id": ObjectId(session_id)})
+    if not current:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    old_label = current.get("label")
+    new_label = update.get("label")
+    if new_label and new_label != old_label:
+        clash = await db.registration_sessions.find_one({
+            "label": {"$regex": f"^{re.escape(new_label)}$", "$options": "i"},
+            "_id": {"$ne": ObjectId(session_id)},
+        })
+        if clash:
+            raise HTTPException(status_code=400, detail="A session with this label already exists")
+
+    await db.registration_sessions.update_one(
         {"_id": ObjectId(session_id)}, {"$set": update}
     )
-    if result.matched_count == 0:
-        raise HTTPException(status_code=404, detail="Session not found")
+
+    if new_label and old_label and new_label != old_label:
+        # Students and quiz assignments store the label itself.
+        await db.users.update_many(
+            {"role": "student", "session": old_label}, {"$set": {"session": new_label}}
+        )
+        await db.quiz_assignments.update_many(
+            {"session_filter": old_label}, {"$set": {"session_filter": new_label}}
+        )
+        await db.quiz_assignments.update_many(
+            {"target_type": "session", "target_ids": old_label},
+            {"$set": {"target_ids.$": new_label}},
+        )
+        await db.quizzes.update_many({"session": old_label}, {"$set": {"session": new_label}})
 
     doc = await db.registration_sessions.find_one({"_id": ObjectId(session_id)})
     return _serialize(doc)

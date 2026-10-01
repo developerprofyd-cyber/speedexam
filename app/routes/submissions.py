@@ -1,10 +1,11 @@
 from datetime import datetime
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
+from pymongo.errors import DuplicateKeyError
 from app.core.security import get_current_student
 from app.database.mongodb import db
 from app.services.results_visibility import results_visible
-from app.services.quiz_schedule import enforce_quiz_access
+from app.services.quiz_schedule import SUBMIT_GRACE, enforce_quiz_access
 
 from app.models.submission import (
     SubmissionCreate
@@ -58,8 +59,9 @@ async def submit_quiz(
     })
     if not student:
         raise HTTPException(status_code=403, detail="You can only submit for your own student account")
-    # Auto-submit fires right at the deadline, so don't reject on close here.
-    await enforce_quiz_access(quiz, student, enforce_close=False)
+    # Auto-submit fires right at the deadline, so allow a short grace — but no
+    # more: once /quizzes/past publishes the answers nothing may be submitted.
+    await enforce_quiz_access(quiz, student, close_grace=SUBMIT_GRACE)
 
     answers = [
         answer.normalized()
@@ -92,7 +94,10 @@ async def submit_quiz(
         "organization_id": student.get("organization_id") if student else None,
     }
 
-    insert_result = await db.submissions.insert_one(payload)
+    try:
+        insert_result = await db.submissions.insert_one(payload)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="Quiz already submitted by this student")
     # Regenerate rankings off the request path — bursts of submissions for the
     # same quiz collapse into a single regen (see ranking_scheduler).
     schedule_ranking_regen(submission.quiz_id)

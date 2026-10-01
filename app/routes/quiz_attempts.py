@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
+from pymongo.errors import DuplicateKeyError
 
 from app.database.mongodb import db
 from app.core.security import get_current_student
@@ -8,7 +9,7 @@ from app.models.quiz_attempt import StartAttempt, ProgressUpdate
 from app.services.scoring import calculate_score
 from app.services.ranking_scheduler import schedule_ranking_regen
 from app.services.results_visibility import results_visible
-from app.services.quiz_schedule import enforce_quiz_access
+from app.services.quiz_schedule import SUBMIT_GRACE, enforce_quiz_access
 
 router = APIRouter(
     prefix="/quiz-attempts",
@@ -29,7 +30,14 @@ def serialize_attempt(attempt: dict) -> dict:
 
 
 def serialize_quiz(quiz: dict) -> dict:
+    """The quiz as sent to the student taking it — never with the answer key.
+
+    Scoring happens server-side; `correct_answer` in this payload let anyone
+    read every answer from the network tab.
+    """
     quiz["_id"] = str(quiz["_id"])
+    for question in quiz.get("questions") or []:
+        question.pop("correct_answer", None)
     return quiz
 
 
@@ -143,11 +151,13 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
 
     # Fetch student to denormalize ranking scope fields onto submission
     student = await db.users.find_one({"student_id": attempt["student_id"]})
+    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])})
 
     submission_payload = {
         "quiz_id": attempt["quiz_id"],
         "student_id": attempt["student_id"],
         "student_name": student.get("name") if student else None,
+        "quiz_title": quiz.get("title") if quiz else None,
         "answers": attempt.get("answers", []),
         "time_taken": attempt.get("time_spent", 0),
         "warnings": attempt.get("warnings", 0),
@@ -161,7 +171,15 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
         "organization_id": student.get("organization_id") if student else None,
     }
 
-    insert_result = await db.submissions.insert_one(submission_payload)
+    try:
+        insert_result = await db.submissions.insert_one(submission_payload)
+    except DuplicateKeyError:
+        # Another request (a manual submit or a second tab) got there first.
+        await db.quiz_attempts.update_one(
+            {"_id": ObjectId(attempt_id_str)},
+            {"$set": {"status": "submitted", "submitted_at": _now_utc()}}
+        )
+        return {"already_submitted": True}
 
     await db.quiz_attempts.update_one(
         {"_id": ObjectId(attempt_id_str)},
@@ -170,7 +188,6 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
 
     schedule_ranking_regen(attempt["quiz_id"])
 
-    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])})
     out = {
         "auto_submitted": True,
         "submission_id": str(insert_result.inserted_id),
@@ -471,6 +488,10 @@ async def submit_attempt(
         raise HTTPException(status_code=404, detail="Attempt not found")
 
     student = await get_authenticated_student(attempt["student_id"], token)
+    quiz = await get_quiz_or_404(attempt["quiz_id"])
+    # Same gate as starting, plus the deadline (with a short grace so a
+    # submit sent right at the close still lands).
+    await enforce_quiz_access(quiz, student, close_grace=SUBMIT_GRACE)
 
     if attempt.get("status") != "in_progress":
         raise HTTPException(
@@ -498,6 +519,7 @@ async def submit_attempt(
         "quiz_id": attempt["quiz_id"],
         "student_id": attempt["student_id"],
         "student_name": student.get("name") if student else None,
+        "quiz_title": quiz.get("title"),
         "answers": attempt.get("answers", []),
         "time_taken": attempt.get("time_spent", 0),
         "warnings": attempt.get("warnings", 0),
@@ -511,7 +533,10 @@ async def submit_attempt(
         "organization_id": student.get("organization_id") if student else None,
     }
 
-    insert_result = await db.submissions.insert_one(submission_payload)
+    try:
+        insert_result = await db.submissions.insert_one(submission_payload)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="Quiz already submitted by this student")
 
     await db.quiz_attempts.update_one(
         {"_id": ObjectId(attempt_id)},
@@ -520,7 +545,6 @@ async def submit_attempt(
 
     schedule_ranking_regen(attempt["quiz_id"])
 
-    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])})
     out = {
         "message": "Quiz submitted successfully",
         "submission_id": str(insert_result.inserted_id),

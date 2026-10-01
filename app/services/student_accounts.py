@@ -5,13 +5,18 @@ Shared helpers for creating student accounts and running the email-verification
 
 import asyncio
 import io
-import random
 import re
 import secrets
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+import logging
+
+from fastapi import HTTPException
+from pymongo.errors import DuplicateKeyError
+
 from app.core.email import send_otp_email
+from app.core.otp import issue_fields, new_code
 from app.core.schooling import extract_level
 from app.core.security import hash_password
 from app.database.mongodb import db
@@ -68,22 +73,23 @@ async def generate_username(
     return candidate
 
 
-def _new_otp() -> tuple[str, datetime]:
-    return f"{random.randint(1000, 9999)}", datetime.utcnow() + timedelta(minutes=OTP_TTL_MINUTES)
+logger = logging.getLogger(__name__)
+
+
+def _new_otp() -> tuple[str, dict]:
+    code = new_code()
+    return code, issue_fields("otp", code, timedelta(minutes=OTP_TTL_MINUTES))
 
 
 async def send_otp(user: dict) -> str:
     """Generate a fresh OTP for `user`, store it, and email it (best-effort)."""
-    otp, expiry = _new_otp()
-    await db.users.update_one(
-        {"_id": user["_id"]},
-        {"$set": {"otp": otp, "otp_expiry": expiry}},
-    )
+    otp, fields = _new_otp()
+    await db.users.update_one({"_id": user["_id"]}, {"$set": fields})
     name = user.get("name") or f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
     try:
-        await asyncio.to_thread(send_otp_email, user["email"], otp, name or "there")
-    except Exception as exc:  # pragma: no cover - email failure must not break the flow
-        print(f"[EMAIL ERROR] {user.get('email')}: {exc}")
+        await asyncio.to_thread(send_otp_email, user["email"], otp, name or "there", OTP_TTL_MINUTES)
+    except Exception:  # pragma: no cover - email failure must not break the flow
+        logger.exception("Could not send code email to %s", user.get("email"))
     return otp
 
 
@@ -156,20 +162,23 @@ async def create_pending_student(
     }
 
     if require_verification:
-        otp, expiry = _new_otp()
-        doc.update({"status": "pending", "is_verified": False, "otp": otp, "otp_expiry": expiry})
+        otp, fields = _new_otp()
+        doc.update({"status": "pending", "is_verified": False, **fields})
     else:
         otp = None
         doc.update({"status": "active", "is_verified": True})
 
-    result = await db.users.insert_one(doc)
+    try:
+        result = await db.users.insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="A user with this email or username already exists")
     doc["_id"] = result.inserted_id
 
     if send_email and require_verification and otp:
         try:
-            await asyncio.to_thread(send_otp_email, email, otp, doc["name"] or "there")
-        except Exception as exc:  # pragma: no cover
-            print(f"[EMAIL ERROR] {email}: {exc}")
+            await asyncio.to_thread(send_otp_email, email, otp, doc["name"] or "there", OTP_TTL_MINUTES)
+        except Exception:  # pragma: no cover
+            logger.exception("Could not send code email to %s", email)
 
     return doc
 

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from app.core.config import settings
+from app.core.downloads import content_disposition, pdf_text, strip_sensitive
 from app.core.email import send_student_welcome_email, send_quiz_schedule_email
 from app.core.security import get_current_org, hash_password
 from app.database.mongodb import db
@@ -91,7 +92,8 @@ async def _quiz_visibility_map(quiz_ids) -> dict:
         quiz = (
             await db.quizzes.find_one(
                 {"_id": ObjectId(qid)},
-                {"results_released": 1, "results_release_at": 1, "title": 1},
+                {"results_released": 1, "results_release_at": 1,
+                 "results_audience": 1, "title": 1},
             )
             if ObjectId.is_valid(str(qid))
             else None
@@ -230,10 +232,7 @@ async def org_students(
 
     students = []
     async for student in db.users.find(query):
-        student = _serialize(student)
-        # Remove sensitive field
-        student.pop("password", None)
-        student.pop("otp", None)
+        student = strip_sensitive(_serialize(student))
         # Show the name captured at registration, not a portal display-name edit.
         student["name"] = official_name(student)
         # Normalise the licence flag so the client always gets a boolean
@@ -449,9 +448,7 @@ async def org_update_student(
     await db.users.update_one({"student_id": student_id, "organization_id": org_id}, {"$set": update})
 
     fresh = await db.users.find_one({"student_id": student_id})
-    fresh = _serialize(fresh)
-    fresh.pop("password", None)
-    fresh.pop("otp", None)
+    fresh = strip_sensitive(_serialize(fresh))
     return {"message": "Student updated", "student": fresh}
 
 
@@ -675,8 +672,7 @@ async def org_student_detail(
     """Get a single student profile — only if they belong to this org."""
     org_id = _org_id_from_token(org)
     student = await _assert_student_belongs_to_org(student_id, org_id)
-    student = _serialize(student)
-    student.pop("password", None)
+    student = strip_sensitive(_serialize(student))
 
     # Attach submission summary
     submissions = await db.submissions.find(
@@ -966,7 +962,7 @@ async def org_student_certificate(
     return StreamingResponse(
         pdf_buffer,
         media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
+        headers={"Content-Disposition": content_disposition(filename)}
     )
 
 
@@ -1022,14 +1018,14 @@ async def org_export_report(
         raise HTTPException(status_code=404, detail="No released results found to export")
 
     org_name = (org.get("organization_name") or "org").replace(" ", "_")
-    filename = f"{org_name}_results.{format}"
+    filename = f"{org_name}_results.{'xlsx' if format == 'excel' else format}"
 
     if format == "csv":
         data = _build_csv(rows)
         return StreamingResponse(
             BytesIO(data),
             media_type="text/csv",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
+            headers={"Content-Disposition": content_disposition(filename)}
         )
 
     if format == "excel":
@@ -1037,7 +1033,7 @@ async def org_export_report(
         return StreamingResponse(
             buffer,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
+            headers={"Content-Disposition": content_disposition(filename)}
         )
 
     if format == "pdf":
@@ -1045,7 +1041,7 @@ async def org_export_report(
         return StreamingResponse(
             buffer,
             media_type="application/pdf",
-            headers={"Content-Disposition": f"attachment; filename={filename}"}
+            headers={"Content-Disposition": content_disposition(filename)}
         )
 
     raise HTTPException(status_code=400, detail="Invalid format. Use csv, excel, or pdf")
@@ -1065,11 +1061,7 @@ async def org_profile(org: dict = Depends(get_current_org)):
     if not doc:
         raise HTTPException(status_code=404, detail="Organization not found")
 
-    doc = _serialize(doc)
-    doc.pop("password", None)
-    doc.pop("otp", None)
-    doc.pop("otp_expiry", None)
-    return doc
+    return strip_sensitive(_serialize(doc))
 
 
 # ─── Internal PDF / CSV / Excel builders ─────────────────────────────────────
@@ -1078,12 +1070,22 @@ _COLUMNS = ["Student ID", "Student Name", "Year Group", "Quiz Title",
             "Score", "Percentage", "Time Taken", "Warnings", "Rank"]
 
 
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _spreadsheet_safe(value):
+    """Keep text that starts like a formula from running when the file opens."""
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def _row_values(row: dict) -> list:
     return [
-        row.get("student_id"),
-        row.get("student_name"),
-        row.get("year_group"),
-        row.get("quiz_title"),
+        _spreadsheet_safe(row.get("student_id")),
+        _spreadsheet_safe(row.get("student_name")),
+        _spreadsheet_safe(row.get("year_group")),
+        _spreadsheet_safe(row.get("quiz_title")),
         row.get("score"),
         row.get("percentage"),
         row.get("time_taken"),
@@ -1153,16 +1155,16 @@ def _generate_certificate_pdf(student: dict, quiz: dict, submission: dict, org_n
         Spacer(1, 16),
         Paragraph("This certifies that", sub_style),
         Spacer(1, 10),
-        Paragraph(f"<b>{student.get('name', 'Student')}</b>", title_style),
+        Paragraph(f"<b>{pdf_text(official_name(student))}</b>", title_style),
         Spacer(1, 16),
         Paragraph(
-            f"has successfully completed <b>{quiz.get('title', 'the quiz')}</b>",
+            f"has successfully completed <b>{pdf_text(quiz.get('title', 'the quiz'))}</b>",
             sub_style
         ),
     ]
 
     if org_name:
-        story.append(Paragraph(f"from <b>{org_name}</b>", body_style))
+        story.append(Paragraph(f"from <b>{pdf_text(org_name)}</b>", body_style))
 
     story += [
         Spacer(1, 20),

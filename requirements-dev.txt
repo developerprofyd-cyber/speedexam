@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==9.1.1
+# Required by fastapi.testclient / starlette.testclient
+httpx2==2.13.1

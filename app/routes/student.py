@@ -18,6 +18,7 @@ from app.core.security import (
     hash_password,
     viewer_is_admin,
 )
+from app.core.downloads import content_disposition, pdf_text, strip_sensitive
 from app.core.storage import upload_file_to_storage
 from app.core.schooling import (
     normalize_country,
@@ -41,16 +42,9 @@ router = APIRouter(
     tags=["Students"]
 )
 
-# Fields nobody but the database layer ever needs — never returned to a
-# client, admin included, since an admin token doesn't need the password hash
-# either.
-_SENSITIVE_FIELDS = ("password", "otp", "otp_expiry", "reset_otp", "reset_otp_expiry")
-
-
-def _strip_sensitive(student: dict) -> dict:
-    for field in _SENSITIVE_FIELDS:
-        student.pop(field, None)
-    return student
+# Password hashes and one-time codes are never returned to a client, admin
+# included (see app/core/downloads.py).
+_strip_sensitive = strip_sensitive
 
 
 async def require_self_or_admin(student_id: str, token: dict) -> dict:
@@ -375,11 +369,11 @@ def _create_certificate_pdf(student, quiz, submission):
         ),
         Spacer(1, 12),
         Paragraph(
-            f"<b>{student.get('legal_name') or student.get('name') or 'Student'}</b>", style_title
+            f"<b>{pdf_text(student.get('legal_name') or student.get('name') or 'Student')}</b>", style_title
         ),
         Spacer(1, 18),
         Paragraph(
-            f"has successfully completed the quiz <b>{quiz.get('title', 'Quiz')}</b>.",
+            f"has successfully completed the quiz <b>{pdf_text(quiz.get('title', 'Quiz'))}</b>.",
             style_body
         ),
         Spacer(1, 18),
@@ -451,6 +445,7 @@ async def get_students(
     cursor = db.users.find(query).sort("_id", -1).skip(skip).limit(limit)
     async for student in cursor:
         student["_id"] = str(student["_id"])
+        _strip_sensitive(student)
         students.append(student)
         student_ids.append(student["student_id"])
 
@@ -574,7 +569,7 @@ async def get_org_students(org_id: str, admin: dict = Depends(get_current_admin)
         }
     ):
         student["_id"] = str(student["_id"])
-        students.append(student)
+        students.append(_strip_sensitive(student))
 
     return students
 
@@ -594,7 +589,7 @@ async def get_students_by_year_group(
         }
     ):
         student["_id"] = str(student["_id"])
-        students.append(student)
+        students.append(_strip_sensitive(student))
 
     return students
 
@@ -840,7 +835,7 @@ async def export_student_results(
             detail="No results found for this student"
         )
 
-    filename = f"{student_id}_results.{format}"
+    filename = f"{student_id}_results.{'xlsx' if format == 'excel' else format}"
 
     if format == "csv":
         payload = _create_csv(rows)
@@ -848,8 +843,7 @@ async def export_student_results(
             BytesIO(payload),
             media_type="text/csv",
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -862,8 +856,7 @@ async def export_student_results(
                 ".spreadsheetml.sheet"
             ),
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -873,8 +866,7 @@ async def export_student_results(
             payload,
             media_type="application/pdf",
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -933,8 +925,7 @@ async def generate_certificate(
         payload,
         media_type="application/pdf",
         headers={
-            "Content-Disposition":
-            f"attachment; filename={filename}"
+            "Content-Disposition": content_disposition(filename)
         }
     )
 
@@ -952,7 +943,7 @@ async def export_quiz_results(
             detail="No results found for this quiz"
         )
 
-    filename = f"{quiz_id}_results.{format}"
+    filename = f"{quiz_id}_results.{'xlsx' if format == 'excel' else format}"
 
     if format == "csv":
         payload = _create_csv(rows)
@@ -960,8 +951,7 @@ async def export_quiz_results(
             BytesIO(payload),
             media_type="text/csv",
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -974,8 +964,7 @@ async def export_quiz_results(
                 ".spreadsheetml.sheet"
             ),
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -985,8 +974,7 @@ async def export_quiz_results(
             payload,
             media_type="application/pdf",
             headers={
-                "Content-Disposition":
-                f"attachment; filename={filename}"
+                "Content-Disposition": content_disposition(filename)
             }
         )
 
@@ -1015,9 +1003,13 @@ async def notifications(student_id: str, token: dict = Depends(get_current_user)
 async def update_year_group(
     student_id: str,
     year_group: str,
-    token: dict = Depends(get_current_user),
+    admin: dict = Depends(get_current_admin),
 ):
-    student = await require_self_or_admin(student_id, token)
+    # Admin-only: a student moving themselves between levels would reach
+    # another level's quizzes. Students ask their school / support instead.
+    student = await db.users.find_one({"student_id": student_id, "role": "student"})
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found")
 
     try:
         year_group = normalize_school_level(student.get("country"), year_group)
@@ -1335,6 +1327,27 @@ async def update_student_profile(
         updates["city"] = payload.city.strip() or None
     if payload.image is not None:
         updates["image_url"] = payload.image or None
+
+    # Country and year group decide a student's level — which quizzes they
+    # reach and which cohort they're compared with. A school manages its own
+    # students' levels; a solo student may correct theirs only until they
+    # have taken a quiz. Admins can always change them.
+    is_admin = token.get("role") == "admin"
+    changes_level = (
+        (payload.country is not None and normalize_country(payload.country) != student.get("country"))
+        or (payload.year_group is not None and payload.year_group != student.get("year_group"))
+    )
+    if changes_level and not is_admin:
+        if student.get("organization_id"):
+            raise HTTPException(
+                status_code=403,
+                detail="Your school manages your year group. Please ask your coordinator to change it.",
+            )
+        if await db.submissions.find_one({"student_id": student_id}, {"_id": 1}):
+            raise HTTPException(
+                status_code=403,
+                detail="Your year group can't be changed after you've taken a quiz. Please contact support.",
+            )
 
     country = student.get("country")
     if payload.country is not None:

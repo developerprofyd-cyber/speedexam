@@ -7,10 +7,13 @@ from uuid import uuid4
 from bson import ObjectId
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 
-from app.core.schooling import normalize_country, normalize_school_level
+from pymongo.errors import DuplicateKeyError
+
+from app.core.schooling import extract_level, normalize_country, normalize_school_level
 from app.core.security import get_current_admin, hash_password
 from app.database.mongodb import db
 from app.models.group import GroupCreate, GroupUpdate
+from app.models.user import validate_new_password, validate_person_name
 
 router = APIRouter(
     prefix="/groups",
@@ -251,30 +254,41 @@ async def upload_group_csv(group_id: str, file: UploadFile = File(...)):
             row_errors.append({"row": i, "error": f"Unknown country '{country_raw}'"})
             continue
 
+        # Same rules as every other way an account is created.
         try:
             normalized_year = normalize_school_level(country, year_group)
+            first_name = validate_person_name(first_name, "First name")
+            last_name = validate_person_name(last_name, "Last name")
+            validate_new_password(password)
         except ValueError as exc:
             row_errors.append({"row": i, "error": str(exc)})
             continue
 
         student_id = str(uuid4())
-        await db.users.insert_one({
-            "student_id": student_id,
-            "first_name": first_name,
-            "last_name": last_name,
-            "name": f"{first_name} {last_name}".strip(),
-            "email": email,
-            "password": await asyncio.to_thread(hash_password, password),
-            "role": "student",
-            "student_type": "solo",
-            "year_group": normalized_year,
-            "organization_id": None,
-            "organization_name": None,
-            "country": country,
-            "status": "active",
-            "is_verified": True,
-            "created_at": datetime.utcnow(),
-        })
+        full_name = f"{first_name} {last_name}".strip()
+        try:
+            await db.users.insert_one({
+                "student_id": student_id,
+                "first_name": first_name,
+                "last_name": last_name,
+                "name": full_name,
+                "legal_name": full_name,
+                "email": email,
+                "password": await asyncio.to_thread(hash_password, password),
+                "role": "student",
+                "student_type": "solo",
+                "year_group": normalized_year,
+                "level": extract_level(normalized_year),
+                "organization_id": None,
+                "organization_name": None,
+                "country": country,
+                "status": "active",
+                "is_verified": True,
+                "created_at": datetime.utcnow(),
+            })
+        except DuplicateKeyError:
+            row_errors.append({"row": i, "error": "A user with this email already exists"})
+            continue
         created_ids.append(student_id)
 
     combined = list(dict.fromkeys(group.get("student_ids", []) + matched_ids + created_ids))

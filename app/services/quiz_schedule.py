@@ -6,7 +6,7 @@ its students (stored in `org_quiz_schedules`). For that org's students, this
 window replaces the quiz's own `access_opens` / `access_closes`.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
@@ -292,7 +292,19 @@ def overlay_student_window(quiz: dict, window: dict | None) -> dict:
 # of those places lets the others be reached ungated.
 
 
-async def enforce_quiz_access(quiz: dict, student: dict, *, enforce_close: bool = True) -> None:
+# How long after a quiz closes a submission is still accepted — covers the
+# auto-submit fired at the deadline and a slow network, nothing more. After
+# this the answers may already be public (GET /quizzes/past).
+SUBMIT_GRACE = timedelta(minutes=2)
+
+
+async def enforce_quiz_access(
+    quiz: dict,
+    student: dict,
+    *,
+    enforce_close: bool = True,
+    close_grace: timedelta = timedelta(0),
+) -> None:
     """Raise 403 if `student` isn't currently allowed to take `quiz`.
 
     - Organization students need a licence from their school, and the school
@@ -393,7 +405,7 @@ async def enforce_quiz_access(quiz: dict, student: dict, *, enforce_close: bool 
                 "opens_at": utc_iso(opens_at),
             },
         )
-    if enforce_close and closes_at and now > closes_at:
+    if enforce_close and closes_at and now > closes_at + close_grace:
         raise HTTPException(
             status_code=403,
             detail={

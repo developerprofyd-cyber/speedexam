@@ -112,6 +112,10 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
     org_ids: set[str] = set()
     group_ids: list[str] = []
     student_ids: set[str] = set()
+    sessions: set[str] = set()
+    # Level assignments reach solo students only, optionally narrowed to one
+    # registration session — same rule as student-side access.
+    level_clauses: list[dict] = []
 
     for a in assignments:
         t = a.get("target_type")
@@ -126,6 +130,16 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
             group_ids.extend(ids)
         elif t == "individual":
             student_ids.update(ids)
+        elif t == "session":
+            sessions.update(ids)
+        elif t == "level" and ids:
+            clause: dict = {
+                "level": {"$in": ids},
+                "organization_id": {"$in": [None, ""]},
+            }
+            if a.get("session_filter"):
+                clause["session"] = a["session_filter"]
+            level_clauses.append(clause)
 
     if group_ids:
         oids = [ObjectId(g) for g in group_ids if ObjectId.is_valid(g)]
@@ -137,6 +151,9 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
         or_clauses.append({"year_group": {"$in": list(year_groups)}})
     if org_ids:
         or_clauses.append({"organization_id": {"$in": list(org_ids)}})
+    if sessions:
+        or_clauses.append({"session": {"$in": list(sessions)}})
+    or_clauses.extend(level_clauses)
     if or_clauses:
         async for u in db.users.find(
             {"role": "student", "$or": or_clauses}, {"student_id": 1}

@@ -139,6 +139,8 @@ class ResetPasswordRequest(BaseModel):
     email: EmailStr
     otp: str
     new_password: str
+
+    _validate_password = field_validator("new_password")(validate_new_password)
 class AdminLogin(BaseModel):
     email: EmailStr
     password: str

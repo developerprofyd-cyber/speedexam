@@ -1,8 +1,12 @@
+import logging
 import re
+from html import escape as html_escape
 
 import boto3
 from botocore.exceptions import ClientError
 from app.core.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 def _get_ses_client():
@@ -16,63 +20,38 @@ def _get_ses_client():
             aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
             aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
         )
-    except Exception as exc:
-        print(f"[OTP EMAIL] SES client init failed: {exc}")
+    except Exception:
+        logger.exception("SES client init failed")
         return None
 
 
-def send_otp_email(to_email: str, otp: str, student_name: str):
-    print(f"[OTP] To: {to_email} | Code: {otp} | Name: {student_name}")
+def send_otp_email(to_email: str, otp: str, student_name: str, minutes: int = 10):
+    """Email a one-time code.
 
-    if not settings.SES_FROM_EMAIL:
-        print("[OTP EMAIL] SES sender email is not configured. OTP printed to console only.")
-        return False
-
-    ses_client = _get_ses_client()
-    if not ses_client:
-        print("[OTP EMAIL] SES is unavailable. OTP printed to console only.")
-        return False
-
-    html_body = f"""
-        <div style="font-family: Arial, sans-serif; max-width: 480px;
-                    margin: auto; padding: 32px; background: #f9f9f9;
-                    border-radius: 12px;">
-            <h2 style="color: #7B2FBE;">QuestX Verification</h2>
-            <p>Hi <strong>{student_name}</strong>,</p>
-            <p>Use the code below to verify your account:</p>
-            <div style="font-size: 36px; font-weight: bold;
-                        letter-spacing: 10px; text-align: center;
-                        background: #7B2FBE; color: white;
-                        padding: 20px; border-radius: 8px; margin: 24px 0;">
-                {otp}
-            </div>
-            <p style="color: #666;">
-                This code expires in <strong>5 minutes</strong>.
-            </p>
-            <p style="color: #666;">
-                If you didn't request this, ignore this email.
-            </p>
-            <hr style="border:none; border-top:1px solid #eee; margin:24px 0;">
-            <p style="color: #aaa; font-size: 12px;">— QuestX Team</p>
-        </div>
+    Sent through the same path as every other message (multipart text + HTML,
+    a named sender, Reply-To, Message-ID on our domain). It used to go out as
+    a bare HTML-only message from an address with no display name — both
+    classic spam signals, on the mail people most need to receive. The code
+    itself is never written to the logs.
     """
-
-    try:
-        ses_client.send_email(
-            Source=settings.SES_FROM_EMAIL,
-            Destination={"ToAddresses": [to_email]},
-            Message={
-                "Subject": {"Data": "Your QuestX Verification Code", "Charset": "UTF-8"},
-                "Body": {
-                    "Html": {"Data": html_body, "Charset": "UTF-8"},
-                },
-            },
-        )
-        print(f"[OTP EMAIL SENT] {to_email}")
-        return True
-    except ClientError as e:
-        print(f"[OTP EMAIL] SES send failed for {to_email}: {e.response['Error']['Message']}")
-        return False
+    name = html_escape(student_name or "there")
+    brand = html_escape(settings.COMPANY_LEGAL_NAME or "Quest X")
+    inner = f"""
+        <p>Hi {name},</p>
+        <p>Here is your {brand} verification code:</p>
+        <p style="font-size: 32px; font-weight: bold; letter-spacing: 8px;
+                  text-align: center; background: #efeaf9; color: #4A1D8C;
+                  padding: 18px; border-radius: 8px; margin: 22px 0;">{otp}</p>
+        <p>It expires in {minutes} minutes. Enter it on the page where you requested it.</p>
+        <p style="color: #666;">If you didn't ask for this code, you can ignore this email —
+           nothing changes on your account without it.</p>
+    """
+    html_body = _shell(
+        "Your verification code",
+        inner,
+        why=f"You're receiving this because a code was requested for {html_escape(to_email)} on {brand}.",
+    )
+    return _send_mime(to_email, f"Your {settings.COMPANY_LEGAL_NAME or 'Quest X'} verification code", html_body)
 
 
 def _plain_text(html: str) -> str:
@@ -113,19 +92,16 @@ def _send_mime(
 ):
     """Send one message. Raw MIME, so it can carry a text part, an attachment
     and the List-Unsubscribe headers."""
-    print(
-        f"[EMAIL] To: {to_email} | Subject: {subject} | "
-        f"attachment: {bool(attachment)} | unsubscribe: {bool(unsubscribe_url)}"
-    )
-
     if not settings.SES_FROM_EMAIL:
-        print("[EMAIL] SES sender email is not configured. Email printed to console only.")
+        logger.warning("SES_FROM_EMAIL not configured; email to %s not sent", to_email)
         return False
 
     ses_client = _get_ses_client()
     if not ses_client:
-        print("[EMAIL] SES is unavailable. Email printed to console only.")
+        logger.warning("SES unavailable; email to %s not sent", to_email)
         return False
+
+    html_body = _as_document(html_body, subject)
 
     from email.mime.application import MIMEApplication
     from email.mime.multipart import MIMEMultipart
@@ -167,11 +143,29 @@ def _send_mime(
             Destinations=[to_email],
             RawMessage={"Data": message.as_bytes()},
         )
-        print(f"[EMAIL SENT] {to_email}" + (f" (+{attachment[0]})" if attachment else ""))
+        logger.info("Email sent to %s: %s", to_email, subject)
         return True
     except ClientError as e:
-        print(f"[EMAIL] SES send failed for {to_email}: {e.response['Error']['Message']}")
+        logger.error("SES send failed for %s: %s", to_email, e.response["Error"]["Message"])
         return False
+
+
+def _as_document(html_body: str, title: str) -> str:
+    """Wrap a fragment in a complete HTML document.
+
+    Filters score HTML mail without <html>/<body> (SpamAssassin
+    HTML_MIME_NO_HTML_TAG) and some clients render bare fragments poorly.
+    """
+    if html_body.lstrip().lower().startswith(("<!doctype", "<html")):
+        return html_body
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{html_escape(title)}</title></head>"
+        '<body style="margin:0; padding:16px; background:#ffffff;">'
+        f"{html_body}</body></html>"
+    )
 
 
 def send_email(
@@ -246,7 +240,7 @@ def send_student_welcome_email(
 ):
     """Sent when an organization adds a student to QuestX."""
     org_line = (
-        f"<strong>{organization_name}</strong> has added you to QuestX."
+        f"<strong>{html_escape(organization_name)}</strong> has added you to QuestX."
         if organization_name
         else "You've been added to QuestX."
     )
@@ -257,7 +251,7 @@ def send_student_welcome_email(
         else "<p>Sign in to QuestX with this email address.</p>"
     )
     inner = f"""
-        <p>Hi <strong>{student_name or 'there'}</strong>,</p>
+        <p>Hi <strong>{html_escape(student_name or 'there')}</strong>,</p>
         <p>{org_line}</p>
         {link}
     """
@@ -301,10 +295,10 @@ def send_quiz_schedule_email(
     when = f"<p><strong>Opens:</strong> {_fmt_in_zone(opens_at, tz_name)}</p>"
     if closes_at:
         when += f"<p><strong>Closes:</strong> {_fmt_in_zone(closes_at, tz_name)}</p>"
-    by = f" by {organization_name}" if organization_name else ""
+    by = f" by {html_escape(organization_name)}" if organization_name else ""
     inner = f"""
-        <p>Hi <strong>{student_name or 'there'}</strong>,</p>
-        <p>The quiz <strong>{quiz_title}</strong> has been scheduled{by}.</p>
+        <p>Hi <strong>{html_escape(student_name or 'there')}</strong>,</p>
+        <p>The quiz <strong>{html_escape(quiz_title)}</strong> has been scheduled{by}.</p>
         {when}
         <p>Sign in to QuestX during this window to take the quiz.</p>
     """
@@ -336,9 +330,9 @@ def send_org_quiz_assigned_email(
         else "<p>Sign in to QuestX and open <strong>Schedule Quizzes</strong>.</p>"
     )
     inner = f"""
-        <p>Hi <strong>{organization_name or 'there'}</strong>,</p>
+        <p>Hi <strong>{html_escape(organization_name or 'there')}</strong>,</p>
         <p>The administrator has assigned the quiz
-           <strong>{quiz_title}</strong> to your students.</p>
+           <strong>{html_escape(quiz_title)}</strong> to your students.</p>
         <p>Your students <strong>won't see this quiz yet</strong>. Pick the date
            and time window during which they may take it — the quiz is released
            to them as soon as you save the schedule.</p>

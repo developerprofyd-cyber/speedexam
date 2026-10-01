@@ -1,9 +1,7 @@
 import asyncio
 import base64
-import mimetypes
-import os
 import re
-from pathlib import Path
+from datetime import timedelta
 from uuid import uuid4
 
 from bson import ObjectId
@@ -37,6 +35,29 @@ router = APIRouter(
     tags=["Quizzes"]
 )
 
+_IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+
+
+def _store_inline_image(image_url: str) -> str:
+    """Upload a base64 image pasted into a question; return its hosted URL."""
+    try:
+        header, data = image_url.split(",", 1)
+        content_type = "image/jpeg"
+        if header.startswith("data:"):
+            content_type = header.split(":", 1)[1].split(";", 1)[0].strip().lower()
+        if content_type not in _IMAGE_TYPES:
+            raise ValueError(f"unsupported image type {content_type or 'unknown'}")
+        file_bytes = base64.b64decode(data)
+        ext = content_type.split("/")[-1]
+        return upload_file_to_storage(
+            file_bytes,
+            f"question-{uuid4().hex}.{ext}",
+            content_type,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
+
+
 def _process_question_images(quiz_data: dict) -> None:
     for question in quiz_data.get("questions", []):
         if not question.get("id"):
@@ -48,62 +69,17 @@ def _process_question_images(quiz_data: dict) -> None:
 
         image_url = image_url.strip()
         if not image_url:
+            question["image_url"] = None
             continue
 
-        if image_url.startswith(("http://", "https://", "blob:")):
+        if image_url.startswith(("data:", "base64,")):
+            question["image_url"] = _store_inline_image(image_url)
             continue
 
-        if image_url.startswith("data:"):
-            try:
-                header, data = image_url.split(",", 1)
-                content_type = header.split(":", 1)[1].split(";", 1)[0]
-                file_bytes = base64.b64decode(data)
-                ext = content_type.split("/")[-1]
-                question["image_url"] = upload_file_to_storage(
-                    file_bytes,
-                    f"question-{uuid4().hex}.{ext}",
-                    content_type,
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
-            continue
-
-        if image_url.startswith("base64,"):
-            try:
-                header, data = image_url.split(",", 1)
-                content_type = "image/jpeg"
-                if header.startswith("data:"):
-                    content_type = header.split(":", 1)[1].split(";", 1)[0]
-                file_bytes = base64.b64decode(data)
-                ext = content_type.split("/")[-1]
-                question["image_url"] = upload_file_to_storage(
-                    file_bytes,
-                    f"question-{uuid4().hex}.{ext}",
-                    content_type,
-                )
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
-            continue
-
-        candidate_paths = [image_url, str(Path(image_url).name)]
-        for candidate_path in candidate_paths:
-            if os.path.isfile(candidate_path):
-                guessed_type, _ = mimetypes.guess_type(candidate_path)
-                content_type = guessed_type or "application/octet-stream"
-                if not content_type.startswith("image/"):
-                    content_type = "application/octet-stream"
-
-                with open(candidate_path, "rb") as image_file:
-                    file_bytes = image_file.read()
-
-                question["image_url"] = upload_file_to_storage(
-                    file_bytes,
-                    os.path.basename(candidate_path),
-                    content_type,
-                )
-                break
-        else:
-            continue
+        # Hosted URLs, and legacy values (a bare file name from old quizzes),
+        # are kept exactly as sent. Nothing is ever read from the server's own
+        # disk: that used to happen for file-name values, which let a quiz
+        # author publish any server file (.env included) to the public CDN.
 
 
 @router.post("/upload-image")
@@ -111,8 +87,9 @@ async def upload_quiz_image(file: UploadFile = File(...), admin: dict = Depends(
     if not file.filename:
         raise HTTPException(status_code=400, detail="Image filename is required")
 
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Only image files are supported")
+    if (file.content_type or "").lower() not in _IMAGE_TYPES:
+        # SVG and friends are refused: served from the CDN they can run script.
+        raise HTTPException(status_code=400, detail="Only JPEG, PNG, GIF and WebP images are supported")
 
     try:
         image_bytes = await file.read()
@@ -203,15 +180,53 @@ async def get_quizzes(
 
     return {"items": quizzes, "total": total, "skip": skip, "limit": limit}
 
-# get past quizzes (already closed)
+# Answers of a closed quiz are published for practice — but only once no one
+# can still submit it (see SUBMIT_GRACE), plus a margin.
+_PAST_QUIZ_DELAY = timedelta(minutes=10)
+
+
+def _practice_view(quiz: dict) -> dict:
+    """What the public Practice page needs, and nothing else — the answer is
+    given as the option's text, which is what the page compares against."""
+    questions = []
+    for q in quiz.get("questions") or []:
+        options = q.get("options") or []
+        idx = str(q.get("correct_answer", ""))
+        answer = options[int(idx)] if idx.isdigit() and int(idx) < len(options) else None
+        questions.append({
+            "id": q.get("id"),
+            "text": q.get("text"),
+            "options": options,
+            "correct_answer": answer,
+            "image_url": q.get("image_url"),
+            "marks": q.get("marks", 1),
+        })
+    return {
+        "_id": str(quiz["_id"]),
+        "title": quiz.get("title"),
+        "description": quiz.get("description"),
+        "year_group": quiz.get("year_group"),
+        "level": quiz.get("level"),
+        "questions": questions,
+    }
+
+
+# get past quizzes (already closed) — public, for the Practice page
 @router.get("/past")
 async def get_past_quizzes():
-    now_str = datetime.utcnow().isoformat()
+    now = datetime.utcnow()
     quizzes = []
-    cursor = db.quizzes.find({"access_closes": {"$lt": now_str}})
+    # Rough string pre-filter, then an exact check on the parsed close time.
+    cursor = db.quizzes.find(
+        {"access_closes": {"$nin": [None, ""], "$lt": now.isoformat()}},
+        {"title": 1, "description": 1, "year_group": 1, "level": 1,
+         "questions": 1, "access_closes": 1},
+    ).sort("_id", -1).limit(50)
     async for quiz in cursor:
-        quiz["_id"] = str(quiz["_id"])
-        quizzes.append(quiz)
+        closes = parse_utc(quiz.get("access_closes"))
+        if not closes or now < closes + _PAST_QUIZ_DELAY:
+            continue
+        quizzes.append(_practice_view(quiz))
     return quizzes
 
 # get single quiz (with access control checks)
@@ -447,15 +462,20 @@ async def update_quiz(
     quiz: QuizCreate,
     admin: dict = Depends(get_current_admin),
 ):
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
+
     quiz_data = quiz.model_dump()
     _process_question_images(quiz_data)
 
-    await db.quizzes.update_one(
+    result = await db.quizzes.update_one(
         {"_id": ObjectId(quiz_id)},
         {
             "$set": quiz_data
         }
     )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Quiz not found")
 
     # Keep the system-managed level assignment in sync with the edited
     # level/session — replace it outright rather than patching in place.
@@ -561,10 +581,21 @@ async def delete_quiz(
     quiz_id: str,
     admin: dict = Depends(get_current_admin),
 ):
+    if not ObjectId.is_valid(quiz_id):
+        raise HTTPException(status_code=400, detail="Invalid Quiz ID format")
 
-    await db.quizzes.delete_one(
+    result = await db.quizzes.delete_one(
         {"_id": ObjectId(quiz_id)}
     )
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Quiz not found")
+
+    # Dependent records that only make sense while the quiz exists.
+    # Submissions are kept — they carry the quiz title for results history.
+    await db.quiz_assignments.delete_many({"quiz_id": quiz_id})
+    await db.org_quiz_schedules.delete_many({"quiz_id": quiz_id})
+    await db.student_quiz_schedules.delete_many({"quiz_id": quiz_id})
+    await db.quiz_attempts.delete_many({"quiz_id": quiz_id, "status": "in_progress"})
 
     return {
         "message": "Quiz Deleted"

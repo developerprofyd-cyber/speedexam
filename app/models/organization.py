@@ -75,6 +75,11 @@ class OrgStudentUpdate(BaseModel):
     @classmethod
     def _check_names(cls, v: Optional[str]) -> Optional[str]:
         return validate_person_name(v, "Name") if v is not None else v
+
+    @field_validator("password")
+    @classmethod
+    def _check_password(cls, v: Optional[str]) -> Optional[str]:
+        return validate_new_password(v) if v else v
     email: Optional[EmailStr] = None
     password: Optional[str] = None          # only changes if provided
     year_group: Optional[str] = None
@@ -151,6 +156,8 @@ class OrganizationResetPasswordRequest(BaseModel):
     contact_email: EmailStr
     otp: str
     new_password: str
+
+    _validate_password = field_validator("new_password")(validate_new_password)
 
 class OrganizationOTPVerify(BaseModel):
     contact_email: EmailStr

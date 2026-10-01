@@ -5,6 +5,8 @@ import boto3
 
 from app.core.config import settings
 
+IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
+
 
 def _get_s3_client():
     access_key = settings.SPACES_ACCESS_KEY or settings.AWS_ACCESS_KEY_ID
@@ -49,6 +51,9 @@ def upload_file_to_storage(file_bytes: bytes, filename: str, content_type: str, 
         "Key": key,
         "Body": file_bytes,
         "ContentType": content_type,
+        # Keys are unique per upload and never overwritten, so CDN edges can
+        # keep them for a year instead of re-fetching from the nyc3 origin.
+        "CacheControl": IMMUTABLE_CACHE,
     }
     if settings.S3_OBJECT_ACL:
         put_args["ACL"] = settings.S3_OBJECT_ACL
@@ -81,6 +86,9 @@ def upload_blog_image(file_bytes: bytes, object_key: str, content_type: str) -> 
         "Key": object_key,
         "Body": file_bytes,
         "ContentType": content_type,
+        # Keys are unique per upload and never overwritten, so CDN edges can
+        # keep them for a year instead of re-fetching from the nyc3 origin.
+        "CacheControl": IMMUTABLE_CACHE,
     }
     if settings.S3_OBJECT_ACL:
         put_args["ACL"] = settings.S3_OBJECT_ACL

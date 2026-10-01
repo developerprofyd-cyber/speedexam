@@ -66,7 +66,10 @@ def upload_videos(videos: dict[int, Path]) -> dict[str, str]:
         key = f"chapter-videos/chapter-{chapter}.mp4"
         extra_args = {
             "ContentType": "video/mp4",
-            "CacheControl": "public, max-age=86400",
+            # 30 days at every CDN edge (Lahore/Karachi included) instead of 1:
+            # each expiry made the edge re-pull a ~90 MB file from New York.
+            # After replacing a video, purge the CDN cache in the DO panel.
+            "CacheControl": "public, max-age=2592000",
             "ContentDisposition": "inline",
         }
         if acl:

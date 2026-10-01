@@ -176,7 +176,12 @@ async def limit_upload_size(request: Request, call_next):
     max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
     if max_bytes > 0:
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > max_bytes:
+        try:
+            declared = int(content_length) if content_length else 0
+        except ValueError:
+            # A malformed header used to crash this middleware with a 500.
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+        if declared > max_bytes:
             return JSONResponse(
                 status_code=413,
                 content={

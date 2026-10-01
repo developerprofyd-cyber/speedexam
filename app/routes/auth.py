@@ -2,7 +2,8 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from datetime import datetime, timedelta
 import asyncio
-import random
+import logging
+import re
 from uuid import uuid4
 from typing import Optional
 from bson import ObjectId
@@ -13,13 +14,17 @@ import hashlib
 import hmac
 import io
 import secrets
+import jwt
 from openpyxl import load_workbook
 from pydantic import EmailStr
+from pymongo import ReturnDocument
+from pymongo.errors import BulkWriteError, DuplicateKeyError
 from app.core.email import send_otp_email, send_student_welcome_email
 from app.core.config import settings
+from app.core.otp import check_code, clear_fields, issue_fields, new_code, recently_sent
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
-from jose import JWTError, jwt
-from jose.exceptions import ExpiredSignatureError
+
+logger = logging.getLogger(__name__)
 
 from app.models.user import (
     UserCreate,
@@ -48,6 +53,7 @@ from app.core.security import (
     hash_password,
     verify_password,
     create_access_token,
+    get_current_admin,
     get_current_org,
 )
 from app.services.student_accounts import (
@@ -59,6 +65,36 @@ router = APIRouter(
     prefix="/auth",
     tags=["Authentication"]
 )
+
+
+RESET_OTP_TTL = timedelta(minutes=10)
+ORG_OTP_TTL = timedelta(minutes=10)
+ACCOUNT_OTP_TTL = timedelta(minutes=10)
+
+
+async def _find_by_email(collection, field: str, email: str, extra: dict | None = None):
+    """Look an account up by email, case-insensitively.
+
+    New addresses are stored lowercased; older org/admin records kept whatever
+    case was typed at sign-up, so an exact lowercase match misses them.
+    """
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    query = {field: email, **(extra or {})}
+    doc = await collection.find_one(query)
+    if doc:
+        return doc
+    return await collection.find_one(
+        {**query, field: {"$regex": f"^{re.escape(email)}$", "$options": "i"}}
+    )
+
+
+def _send_code(email: str, code: str, name: str, minutes: int = 10) -> None:
+    try:
+        send_otp_email(email, code, name, minutes)
+    except Exception:
+        logger.exception("Could not send code email to %s", email)
 
 
 def _student_token(user: dict) -> str:
@@ -110,7 +146,7 @@ async def unified_login(payload: UserLogin):
     is_email = "@" in email
 
     user = await (
-        db.users.find_one({"email": email}) if is_email
+        _find_by_email(db.users, "email", email) if is_email
         else db.users.find_one({"username": email, "role": "student"})
     )
     if user:
@@ -126,7 +162,7 @@ async def unified_login(payload: UserLogin):
         if role == "student":
             return await _login_student(user, payload.password)
 
-    org = await db.organizations.find_one({"contact_email": email}) if is_email else None
+    org = await _find_by_email(db.organizations, "contact_email", email) if is_email else None
     if org:
         if not org.get("password") or not await asyncio.to_thread(verify_password, payload.password, org["password"]):
             raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -170,11 +206,12 @@ async def get_schooling_options():
 # ==================================================
 
 @router.post("/admin/register")
-async def admin_register(admin: AdminRegister):
+async def admin_register(admin: AdminRegister, current_admin: dict = Depends(get_current_admin)):
+    """Create another admin. Only an existing admin may do this — the very
+    first admin is created from the server with `python -m scripts.create_admin`."""
+    email = admin.email.strip().lower()
 
-    existing = await db.users.find_one(
-        {"email": admin.email}
-    )
+    existing = await _find_by_email(db.users, "email", email)
 
     if existing:
         raise HTTPException(
@@ -184,7 +221,7 @@ async def admin_register(admin: AdminRegister):
 
     payload = {
         "name": admin.name,
-        "email": admin.email,
+        "email": email,
         "password": await asyncio.to_thread(hash_password, admin.password),
         "role": "admin"
     }
@@ -204,12 +241,7 @@ async def admin_register(admin: AdminRegister):
 @router.post("/admin/login")
 async def admin_login(admin: AdminLogin):
 
-    db_user = await db.users.find_one(
-        {
-            "email": admin.email,
-            "role": "admin"
-        }
-    )
+    db_user = await _find_by_email(db.users, "email", admin.email, {"role": "admin"})
 
     if not db_user:
         raise HTTPException(
@@ -256,11 +288,32 @@ SIGNUP_TOKEN_MINUTES = 15
 SIGNUP_TOKEN_PURPOSE = "signup_email_verify"
 
 
-def _signup_otp() -> str:
-    # Six digits, not four: the code can't be invalidated server-side after N
-    # wrong tries (there's no server-side state), so the guess space carries
-    # that weight instead — a million combinations against a 15-minute token.
-    return f"{secrets.randbelow(900000) + 100000}"
+SIGNUP_MAX_ATTEMPTS = 5
+
+
+async def _spend_signup_attempt(token: str) -> None:
+    """Count one guess against this signup token; refuse after the limit.
+
+    Only a hash of the token is stored, with an expiry (TTL index in
+    database/indexes.py) — still nothing about the person themselves.
+    """
+    key = hashlib.sha256(token.encode()).hexdigest()
+    row = await db.signup_attempts.find_one_and_update(
+        {"_id": key},
+        {
+            "$inc": {"count": 1},
+            "$setOnInsert": {
+                "expires_at": datetime.utcnow() + timedelta(minutes=SIGNUP_TOKEN_MINUTES + 5)
+            },
+        },
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    if row and row.get("count", 0) > SIGNUP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many incorrect attempts. Please start again to get a new code.",
+        )
 
 
 def _otp_fingerprint(email: str, otp: str) -> str:
@@ -282,10 +335,29 @@ async def start_student_registration(payload: SignupStart):
     """Step 1 — email a verification code. No account, no stored data."""
     email = payload.email.strip().lower()
 
-    if await db.users.find_one({"email": email}):
+    if await _find_by_email(db.users, "email", email):
         raise HTTPException(status_code=400, detail="Student already exists")
 
-    otp = _signup_otp()
+    # One code per address per minute — otherwise this public form can be used
+    # to flood a stranger's inbox. Only a hash of the address is kept.
+    email_key = "send:" + hashlib.sha256(email.encode()).hexdigest()
+    now = datetime.utcnow()
+    recent = await db.signup_attempts.find_one_and_update(
+        {"_id": email_key, "sent_at": {"$gt": now - timedelta(seconds=60)}},
+        {"$set": {"touched_at": now}},
+    )
+    if recent:
+        raise HTTPException(
+            status_code=429,
+            detail="A code was just sent. Please wait a minute before asking again.",
+        )
+    await db.signup_attempts.update_one(
+        {"_id": email_key},
+        {"$set": {"sent_at": now, "expires_at": now + timedelta(minutes=5)}},
+        upsert=True,
+    )
+
+    otp = new_code()
     token = create_access_token(
         {
             "purpose": SIGNUP_TOKEN_PURPOSE,
@@ -295,13 +367,10 @@ async def start_student_registration(payload: SignupStart):
         timedelta(minutes=SIGNUP_TOKEN_MINUTES),
     )
 
-    try:
-        # No name yet — and that's deliberate. Nothing the sender typed is
-        # echoed into this email, so the form can't be used to mail text to
-        # a stranger.
-        await asyncio.to_thread(send_otp_email, email, otp, "there")
-    except Exception as exc:
-        print(f"[EMAIL ERROR] {email}: {exc}")
+    # No name yet — and that's deliberate. Nothing the sender typed is
+    # echoed into this email, so the form can't be used to mail text to
+    # a stranger.
+    await asyncio.to_thread(_send_code, email, otp, "there", SIGNUP_TOKEN_MINUTES)
 
     return {
         "message": "Check your email for the verification code.",
@@ -311,18 +380,18 @@ async def start_student_registration(payload: SignupStart):
     }
 
 
-def _read_signup_token(token: str, otp: str) -> str:
+async def _read_signup_token(token: str, otp: str) -> str:
     """Return the verified email, or raise."""
     try:
         claims = jwt.decode(
             token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM]
         )
-    except ExpiredSignatureError:
+    except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=400,
             detail="This code has expired. Please start again.",
         )
-    except JWTError:
+    except jwt.PyJWTError:
         raise HTTPException(status_code=400, detail="Invalid verification request.")
 
     if claims.get("purpose") != SIGNUP_TOKEN_PURPOSE:
@@ -330,6 +399,7 @@ def _read_signup_token(token: str, otp: str) -> str:
 
     email = (claims.get("email") or "").strip().lower()
     expected = claims.get("otp") or ""
+    await _spend_signup_attempt(token)
     if not email or not secrets.compare_digest(expected, _otp_fingerprint(email, otp.strip())):
         raise HTTPException(status_code=400, detail="Invalid OTP code.")
     return email
@@ -338,7 +408,7 @@ def _read_signup_token(token: str, otp: str) -> str:
 @router.post("/student/register/complete")
 async def complete_student_registration(payload: SignupComplete):
     """Step 2 — code checked, create the account from the browser's form."""
-    email = _read_signup_token(payload.verification_token, payload.otp)
+    email = await _read_signup_token(payload.verification_token, payload.otp)
 
     user = payload.profile
     if user.email.strip().lower() != email:
@@ -347,8 +417,18 @@ async def complete_student_registration(payload: SignupComplete):
             detail="This code was sent to a different email address.",
         )
 
-    if await db.users.find_one({"email": email}):
+    if await _find_by_email(db.users, "email", email):
         raise HTTPException(status_code=400, detail="Student already exists")
+
+    # Self-registration always creates a solo student. School membership is
+    # only ever granted by the school itself (roster add / CSV import) —
+    # trusting an organization_id from this form let anyone skip payment and
+    # join, and use up, another school's paid licences.
+    session_label = (user.session or "").strip() or None
+    if session_label and not await db.registration_sessions.find_one(
+        {"label": session_label, "is_active": True}
+    ):
+        raise HTTPException(status_code=400, detail="Please choose a valid registration session.")
 
     full_name = f"{user.first_name} {user.last_name}".strip()
     doc = {
@@ -364,15 +444,14 @@ async def complete_student_registration(payload: SignupComplete):
 
         "role": "student",
 
-        # solo | organization
-        "student_type": user.student_type,
+        "student_type": "solo",
 
         # Year 1, Year 2, Year 3 ...
         "year_group": user.year_group,
         # Country-agnostic level (e.g. "Novas") — drives level-based quiz assignment
         "level": user.level,
         # Solo-only: which admin-managed registration intake they signed up under
-        "session": user.session,
+        "session": session_label,
 
         # location fields
         "country": user.country,
@@ -384,16 +463,19 @@ async def complete_student_registration(payload: SignupComplete):
         "date": user.date.isoformat() if user.date else None,
         "time": user.time.isoformat() if user.time else None,
 
-        # organization fields
-        "organization_id": user.organization_id,
-        "organization_name": user.organization_name,
+        "organization_id": None,
+        "organization_name": None,
 
         # The address is proven by the time we get here.
         "status": "active",
         "is_verified": True,
         "created_at": datetime.utcnow(),
     }
-    result = await db.users.insert_one(doc)
+    try:
+        result = await db.users.insert_one(doc)
+    except DuplicateKeyError:
+        # Two completions racing for the same address (unique index).
+        raise HTTPException(status_code=400, detail="Student already exists")
     doc["_id"] = result.inserted_id
 
     return {
@@ -402,7 +484,7 @@ async def complete_student_registration(payload: SignupComplete):
         "token_type": "bearer",
         "role": "student",
         "student": student_public(doc),
-        "next": "/student/dashboard" if doc.get("organization_id") else "/payment",
+        "next": "/payment",
     }
 
 
@@ -535,7 +617,7 @@ async def register_organization_students_csv(
             student = BulkStudentEntry(
                 first_name=row["first_name"].strip(),
                 last_name=row["last_name"].strip(),
-                email=None if no_email else row["email"].strip(),
+                email=None if no_email else row["email"].strip().lower(),
                 password=None if no_email else row["password"].strip(),
                 year_group=(row.get("year_group", "").strip() or batch_year_group or ""),
                 phone=row["phone"].strip() if has_phone and row.get("phone", "").strip() else None,
@@ -657,8 +739,18 @@ async def register_organization_students_csv(
 
     inserted_ids = []
     if to_insert:
-        result = await db.users.insert_many(to_insert, ordered=False)
-        inserted_ids = [str(_id) for _id in result.inserted_ids]
+        try:
+            result = await db.users.insert_many(to_insert, ordered=False)
+            inserted_ids = [str(_id) for _id in result.inserted_ids]
+        except BulkWriteError as exc:
+            # A row collided with an account created meanwhile (unique email /
+            # username). Everything else in the batch was still inserted.
+            failed = {err.get("index") for err in exc.details.get("writeErrors", [])}
+            for idx in sorted(failed):
+                skipped.append({"email": to_insert[idx].get("email"), "reason": "duplicate"})
+            to_insert = [doc for i, doc in enumerate(to_insert) if i not in failed]
+            inserted_ids = [str(doc["_id"]) for doc in to_insert if doc.get("_id")]
+            credentials = [c for c in credentials if any(d.get("username") == c["username"] for d in to_insert)]
 
     # Welcome email to each imported student (best-effort). Students with no
     # email address get nothing — their school hands out their credentials.
@@ -674,7 +766,7 @@ async def register_organization_students_csv(
                 f"{settings.FRONTEND_URL}/login",
             )
         except Exception as exc:  # pragma: no cover
-            print(f"[EMAIL ERROR] welcome {doc.get('email')}: {exc}")
+            logger.warning("Welcome email to %s failed: %s", doc.get("email"), exc)
 
     # The generated credentials go back once, as a spreadsheet to download —
     # passwords are hashed on the way in and can't be shown again later.
@@ -704,31 +796,20 @@ async def verify_otp(payload: OTPVerify):
     # Accounts that already exist and still need verifying (staff-created, or
     # from before signups were verified up front). A new signup never reaches
     # here — it goes through /student/register/complete.
-    email = payload.email.strip().lower()
-    user = await db.users.find_one({"email": email, "role": "student"})
+    user = await _find_by_email(db.users, "email", payload.email, {"role": "student"})
     if not user:
         raise HTTPException(status_code=404, detail="Student not found")
 
     if user.get("is_verified") is True:
         return {"message": "Account is already verified"}
 
-    db_otp = user.get("otp")
-    db_expiry = user.get("otp_expiry")
-
-    if not db_otp or not db_expiry:
-        raise HTTPException(status_code=400, detail="No OTP found for this email. Please request a new one.")
-
-    if datetime.utcnow() > db_expiry:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-    if db_otp != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+    await check_code(db.users, user, "otp", payload.otp)
 
     await db.users.update_one(
         {"_id": user["_id"]},
         {
             "$set": {"is_verified": True, "status": "active"},
-            "$unset": {"otp": "", "otp_expiry": ""},
+            "$unset": clear_fields("otp"),
         },
     )
     user = await db.users.find_one({"_id": user["_id"]})
@@ -756,17 +837,22 @@ async def verify_otp(payload: OTPVerify):
 async def resend_otp(payload: OTPResend):
     # A signup in progress re-requests its code from /student/register/start —
     # this is only for accounts that already exist.
-    email = payload.email.strip().lower()
-    user = await db.users.find_one({"email": email, "role": "student"})
+    user = await _find_by_email(db.users, "email", payload.email, {"role": "student"})
     if not user:
         raise HTTPException(status_code=404, detail="Student not found")
 
     if user.get("is_verified") is True:
         return {"message": "Account is already verified"}
 
+    if recently_sent(user, "otp"):
+        raise HTTPException(
+            status_code=429,
+            detail="A code was just sent. Please wait a minute before asking again.",
+        )
+
     await send_otp(user)   # generates, stores and emails a fresh code
 
-    return {"message": "A new OTP code has been sent to your email."}
+    return {"message": "A new code has been sent to your email."}
 
 
 # ==================================================
@@ -775,16 +861,10 @@ async def resend_otp(payload: OTPResend):
 
 @router.post("/organization/login")
 async def organization_login(payload: OrganizationLogin):
-    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+    org = await _find_by_email(db.organizations, "contact_email", payload.contact_email)
 
-    if not org:
+    if not org or not org.get("password"):
         raise HTTPException(status_code=401, detail="Invalid credentials")
-
-    if not org.get("password"):
-        raise HTTPException(
-            status_code=401,
-            detail="This organization has no password set. Please re-register with a password."
-        )
 
     if not await asyncio.to_thread(verify_password, payload.password, org["password"]):
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -792,7 +872,7 @@ async def organization_login(payload: OrganizationLogin):
     if not org.get("is_verified"):
         raise HTTPException(
             status_code=401,
-            detail="Organization email not verified. Please verify your OTP first."
+            detail="Organization email not verified. Please verify your code first."
         )
 
     token = create_access_token({
@@ -820,78 +900,66 @@ async def organization_login(payload: OrganizationLogin):
 
 @router.post("/organization/register")
 async def organization_register(org: OrganizationRegister):
-    existing = await db.organizations.find_one({"contact_email": org.contact_email})
+    contact_email = org.contact_email.strip().lower()
+    existing = await _find_by_email(db.organizations, "contact_email", contact_email)
     if existing and existing.get("is_verified") is True:
         raise HTTPException(
             status_code=400,
             detail="Organization is already registered and verified."
         )
 
-    otp = f"{random.randint(1000, 9999)}"
-    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
     org_country = normalize_country(org.country) if org.country else None
+    profile = {
+        "name": org.name,
+        "school_email": org.school_email,
+        "school_phone": org.school_phone,
+        "coordinator_name": org.coordinator_name,
+        "coordinator_email": org.coordinator_email,
+        "coordinator_phone": org.coordinator_phone,
+        "country": org_country,
+        "city": org.city,
+        "state": org.state,
+        "address": org.address,
+        "password": await asyncio.to_thread(hash_password, org.password),
+    }
+
+    # A repeat submission within the cooldown keeps the code already emailed
+    # rather than sending another one.
+    code = None
+    if not (existing and recently_sent(existing, "otp")):
+        code = new_code()
+        profile.update(issue_fields("otp", code, ORG_OTP_TTL))
 
     if existing:
         # Update existing unverified organization
-        await db.organizations.update_one(
-            {"_id": existing["_id"]},
-            {
-                "$set": {
-                    "name": org.name,
-                    "school_email": org.school_email,
-                    "school_phone": org.school_phone,
-                    "coordinator_name": org.coordinator_name,
-                    "coordinator_email": org.coordinator_email,
-                    "coordinator_phone": org.coordinator_phone,
-                    "country": org_country,
-                    "city": org.city,
-                    "state": org.state,
-                    "address": org.address,
-                    "password": await asyncio.to_thread(hash_password, org.password),
-                    "otp": otp,
-                    "otp_expiry": otp_expiry
-                }
-            }
-        )
+        await db.organizations.update_one({"_id": existing["_id"]}, {"$set": profile})
         org_id = str(existing["_id"])
         org_code = existing.get("code", f"ORG-{str(uuid4())[:8].upper()}")
         if "code" not in existing:
             await db.organizations.update_one({"_id": existing["_id"]}, {"$set": {"code": org_code}})
     else:
-        # Create a new organization
         org_code = f"ORG-{str(uuid4())[:8].upper()}"
-        payload = {
-            "name": org.name,
-            "contact_email": org.contact_email,
-            "school_email": org.school_email,
-            "school_phone": org.school_phone,
-            "coordinator_name": org.coordinator_name,
-            "coordinator_email": org.coordinator_email,
-            "coordinator_phone": org.coordinator_phone,
-            "country": org_country,
-            "city": org.city,
-            "state": org.state,
-            "address": org.address,
-            "password": await asyncio.to_thread(hash_password, org.password),
-            "code": org_code,
-            "otp": otp,
-            "otp_expiry": otp_expiry,
-            "is_verified": False,
-            "created_at": datetime.utcnow()
-        }
-        result = await db.organizations.insert_one(payload)
+        try:
+            result = await db.organizations.insert_one({
+                **profile,
+                "contact_email": contact_email,
+                "code": org_code,
+                "is_verified": False,
+                "created_at": datetime.utcnow(),
+            })
+        except DuplicateKeyError:
+            raise HTTPException(status_code=400, detail="Organization is already registered.")
         org_id = str(result.inserted_id)
 
-    try:
-        await asyncio.to_thread(send_otp_email, org.contact_email, otp, org.name)
-    except Exception as e:
-        print(f"[EMAIL ERROR] {org.contact_email}: {e}")
+    if code:
+        await asyncio.to_thread(_send_code, contact_email, code, org.name)
 
+    # The code is only ever delivered by email — returning it here let anyone
+    # "verify" an address they don't own.
     return {
-        "message": "Organization registered successfully. Check your email for the OTP.",
+        "message": "Organization registered successfully. Check your email for the code.",
         "organization_id": org_id,
         "code": org_code,
-        "otp": otp  # For testing/development ease
     }
 
 
@@ -901,7 +969,7 @@ async def organization_register(org: OrganizationRegister):
 
 @router.post("/organization/verify-otp")
 async def organization_verify_otp(payload: OrganizationOTPVerify):
-    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+    org = await _find_by_email(db.organizations, "contact_email", payload.contact_email)
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
 
@@ -912,29 +980,11 @@ async def organization_verify_otp(payload: OrganizationOTPVerify):
             "code": org.get("code")
         }
 
-    db_otp = org.get("otp")
-    db_expiry = org.get("otp_expiry")
-
-    if not db_otp or not db_expiry:
-        raise HTTPException(status_code=400, detail="No OTP found. Please request a new one.")
-
-    if datetime.utcnow() > db_expiry:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-    if db_otp != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+    await check_code(db.organizations, org, "otp", payload.otp)
 
     await db.organizations.update_one(
         {"_id": org["_id"]},
-        {
-            "$set": {
-                "is_verified": True
-            },
-            "$unset": {
-                "otp": "",
-                "otp_expiry": ""
-            }
-        }
+        {"$set": {"is_verified": True}, "$unset": clear_fields("otp")},
     )
 
     return {
@@ -950,307 +1000,133 @@ async def organization_verify_otp(payload: OrganizationOTPVerify):
 
 @router.post("/organization/resend-otp")
 async def organization_resend_otp(payload: OrganizationOTPResend):
-    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+    org = await _find_by_email(db.organizations, "contact_email", payload.contact_email)
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")
 
     if org.get("is_verified") is True:
         return {"message": "Organization is already verified"}
 
-    new_otp = f"{random.randint(1000, 9999)}"
-    new_expiry = datetime.utcnow() + timedelta(minutes=5)
-
-    await db.organizations.update_one(
-        {"_id": org["_id"]},
-        {
-            "$set": {
-                "otp": new_otp,
-                "otp_expiry": new_expiry
-            }
-        }
-    )
-
-    try:
-        await asyncio.to_thread(send_otp_email, payload.contact_email, new_otp, org.get("name", "Organization"))
-    except Exception as e:
-        print(f"[EMAIL ERROR] {payload.contact_email}: {e}")
-
-    return {
-        "message": "A new OTP code has been sent to the organization email.",
-        "otp": new_otp  # For testing/development ease
-    }
-
-@router.post("/student/forgot-password")
-async def student_forgot_password(payload: ForgotPasswordRequest):
-    user = await db.users.find_one({"email": payload.email, "role": "student"})
-
-    # Don't leak whether the email exists
-    if not user:
-        print(f"[PASSWORD RESET OTP] No student account found for: {payload.email}")
-        return {"message": "If an account with that email exists, an OTP has been sent."}
-
-    otp = f"{random.randint(1000, 9999)}"
-    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
-
-    await db.users.update_one(
-        {"_id": user["_id"]},
-        {
-            "$set": {
-                "reset_otp": otp,
-                "reset_otp_expiry": otp_expiry
-            }
-        }
-    )
-    print(f"[PASSWORD RESET OTP] {user['email']}: {otp}")
-
-    try:
-        await asyncio.to_thread(
-            send_otp_email,
-            user["email"],
-            otp,
-            user.get("name", "Student")
+    if recently_sent(org, "otp"):
+        raise HTTPException(
+            status_code=429,
+            detail="A code was just sent. Please wait a minute before asking again.",
         )
-    except Exception as e:
-        print(f"[EMAIL ERROR] {user['email']}: {e}")
 
-    return {
-        "message": "If an account with that email exists, an OTP has been sent.",
-        # "otp": otp  # ← remove in production
-    }
+    code = new_code()
+    await db.organizations.update_one(
+        {"_id": org["_id"]}, {"$set": issue_fields("otp", code, ORG_OTP_TTL)}
+    )
+    await asyncio.to_thread(_send_code, org["contact_email"], code, org.get("name") or "there")
+
+    return {"message": "A new code has been sent to the organization email."}
 
 
-@router.post("/forgot-password")
-async def unified_forgot_password(payload: ForgotPasswordRequest):
-    """Send one reset OTP for whichever account owns this email address."""
-    email = payload.email.strip().lower()
-    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
-    collection = db.users
-    display_name = "User"
+# ==================================================
+# PASSWORD RESET
+# ==================================================
+# One implementation. The per-role endpoints below are kept for older clients
+# and only narrow which kind of account is looked up.
 
-    if account:
-        display_name = account.get("name") or account.get("email") or "User"
-    else:
-        account = await db.organizations.find_one({"contact_email": email})
-        collection = db.organizations
-        display_name = account.get("name", "Organization") if account else "User"
+_RESET_SENT = "If an account with that email exists, a code has been sent."
 
-    # Keep the response identical when no account exists to avoid email enumeration.
-    if account:
-        otp = f"{random.randint(1000, 9999)}"
+
+async def _account_for_reset(email: str, scope: str):
+    """(collection, account) for a reset, or (None, None).
+
+    scope: "any" | "student" | "admin" | "organization"
+    """
+    if scope in ("any", "student", "admin"):
+        roles = ["student", "admin"] if scope == "any" else [scope]
+        account = await _find_by_email(db.users, "email", email, {"role": {"$in": roles}})
+        if account:
+            return db.users, account
+    if scope in ("any", "organization"):
+        account = await _find_by_email(db.organizations, "contact_email", email)
+        if account:
+            return db.organizations, account
+    return None, None
+
+
+async def _start_reset(email: str, scope: str) -> dict:
+    collection, account = await _account_for_reset(email, scope)
+    # Same response whether or not the account exists (no email enumeration),
+    # and nothing new is sent inside the resend cooldown.
+    if account and not recently_sent(account, "reset_otp"):
+        code = new_code()
         await collection.update_one(
             {"_id": account["_id"]},
-            {"$set": {"reset_otp": otp, "reset_otp_expiry": datetime.utcnow() + timedelta(minutes=5)}}
+            {"$set": issue_fields("reset_otp", code, RESET_OTP_TTL)},
         )
-        print(f"[PASSWORD RESET OTP] {email}: {otp}")
-        try:
-            await asyncio.to_thread(send_otp_email, email, otp, display_name)
-        except Exception as e:
-            print(f"[EMAIL ERROR] {email}: {e}")
-    else:
-        print(f"[PASSWORD RESET OTP] No account found for: {email}")
-
-    return {"message": "If an account with that email exists, an OTP has been sent."}
+        to_email = account.get("email") or account.get("contact_email")
+        await asyncio.to_thread(_send_code, to_email, code, account.get("name") or "there")
+    return {"message": _RESET_SENT}
 
 
-@router.post("/reset-password")
-async def unified_reset_password(payload: ResetPasswordRequest):
-    """Reset the password for the account matching the email and OTP."""
-    email = payload.email.strip().lower()
-    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
-    collection = db.users
-
-    if not account:
-        account = await db.organizations.find_one({"contact_email": email})
-        collection = db.organizations
-
+async def _finish_reset(email: str, otp: str, new_password: str, scope: str) -> dict:
+    collection, account = await _account_for_reset(email, scope)
     if not account:
         raise HTTPException(status_code=400, detail="Invalid reset request.")
 
-    if not account.get("reset_otp") or not account.get("reset_otp_expiry"):
-        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
-    if datetime.utcnow() > account["reset_otp_expiry"]:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-    if account["reset_otp"] != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
+    await check_code(collection, account, "reset_otp", otp)
 
     await collection.update_one(
         {"_id": account["_id"]},
         {
-            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
-            "$unset": {"reset_otp": "", "reset_otp_expiry": ""},
+            "$set": {"password": await asyncio.to_thread(hash_password, new_password)},
+            "$unset": clear_fields("reset_otp"),
         },
     )
     return {"message": "Password reset successfully. You can now login with your new password."}
 
 
+@router.post("/forgot-password")
+async def unified_forgot_password(payload: ForgotPasswordRequest):
+    """Send one reset code for whichever account owns this email address."""
+    return await _start_reset(payload.email, "any")
+
+
 @router.post("/verify-reset-otp")
 async def verify_unified_reset_otp(payload: ResetOTPVerify):
-    """Validate a reset OTP before showing the new-password form."""
-    email = payload.email.strip().lower()
-    account = await db.users.find_one({"email": email, "role": {"$in": ["student", "admin"]}})
+    """Check a reset code before showing the new-password form (spends one attempt)."""
+    collection, account = await _account_for_reset(payload.email, "any")
     if not account:
-        account = await db.organizations.find_one({"contact_email": email})
-
-    if not account or not account.get("reset_otp") or not account.get("reset_otp_expiry"):
         raise HTTPException(status_code=400, detail="No valid reset code found. Please request a new one.")
-    if datetime.utcnow() > account["reset_otp_expiry"]:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-    if account["reset_otp"] != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
-
-    return {"message": "OTP verified."}
+    await check_code(collection, account, "reset_otp", payload.otp)
+    return {"message": "Code verified."}
 
 
-# ==================================================
-# STUDENT RESET PASSWORD
-# ==================================================
+@router.post("/reset-password")
+async def unified_reset_password(payload: ResetPasswordRequest):
+    """Reset the password for the account matching the email and code."""
+    return await _finish_reset(payload.email, payload.otp, payload.new_password, "any")
+
+
+@router.post("/student/forgot-password")
+async def student_forgot_password(payload: ForgotPasswordRequest):
+    return await _start_reset(payload.email, "student")
+
 
 @router.post("/student/reset-password")
 async def student_reset_password(payload: ResetPasswordRequest):
-    user = await db.users.find_one({"email": payload.email, "role": "student"})
-    if not user:
-        raise HTTPException(status_code=404, detail="Student not found")
+    return await _finish_reset(payload.email, payload.otp, payload.new_password, "student")
 
-    db_otp = user.get("reset_otp")
-    db_expiry = user.get("reset_otp_expiry")
 
-    if not db_otp or not db_expiry:
-        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
-
-    if datetime.utcnow() > db_expiry:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-    if db_otp != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
-
-    await db.users.update_one(
-        {"_id": user["_id"]},
-        {
-            "$set": {
-                "password": await asyncio.to_thread(hash_password, payload.new_password)
-            },
-            "$unset": {
-                "reset_otp": "",
-                "reset_otp_expiry": ""
-            }
-        }
-    )
-
-    return {"message": "Password reset successfully. You can now login with your new password."}
 @router.post("/organization/forgot-password")
 async def organization_forgot_password(payload: OrganizationForgotPasswordRequest):
-    org = await db.organizations.find_one({"contact_email": payload.contact_email})
+    return await _start_reset(payload.contact_email, "organization")
 
-    if not org:
-        print(f"[PASSWORD RESET OTP] No organization account found for: {payload.contact_email}")
-        return {"message": "If an organization with that email exists, an OTP has been sent."}
-
-    otp = f"{random.randint(1000, 9999)}"
-    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
-
-    await db.organizations.update_one(
-        {"_id": org["_id"]},
-        {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
-    )
-    print(f"[PASSWORD RESET OTP] {org['contact_email']}: {otp}")
-
-    try:
-        await asyncio.to_thread(
-            send_otp_email, org["contact_email"], otp, org.get("name", "Organization")
-        )
-    except Exception as e:
-        print(f"[EMAIL ERROR] {org['contact_email']}: {e}")
-
-    return {"message": "If an organization with that email exists, an OTP has been sent."}
-
-
-# ==================================================
-# ORGANIZATION RESET PASSWORD
-# ==================================================
 
 @router.post("/organization/reset-password")
 async def organization_reset_password(payload: OrganizationResetPasswordRequest):
-    org = await db.organizations.find_one({"contact_email": payload.contact_email})
-    if not org:
-        raise HTTPException(status_code=404, detail="Organization not found")
+    return await _finish_reset(payload.contact_email, payload.otp, payload.new_password, "organization")
 
-    db_otp = org.get("reset_otp")
-    db_expiry = org.get("reset_otp_expiry")
 
-    if not db_otp or not db_expiry:
-        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
-
-    if datetime.utcnow() > db_expiry:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-    if db_otp != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
-
-    await db.organizations.update_one(
-        {"_id": org["_id"]},
-        {
-            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
-            "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
-        }
-    )
-
-    return {"message": "Password reset successfully. You can now login with your new password."}
 @router.post("/admin/forgot-password")
 async def admin_forgot_password(payload: ForgotPasswordRequest):
-    admin = await db.users.find_one({"email": payload.email, "role": "admin"})
+    return await _start_reset(payload.email, "admin")
 
-    if not admin:
-        print(f"[PASSWORD RESET OTP] No admin account found for: {payload.email}")
-        return {"message": "If an account with that email exists, an OTP has been sent."}
-
-    otp = f"{random.randint(1000, 9999)}"
-    otp_expiry = datetime.utcnow() + timedelta(minutes=5)
-
-    await db.users.update_one(
-        {"_id": admin["_id"]},
-        {"$set": {"reset_otp": otp, "reset_otp_expiry": otp_expiry}}
-    )
-    print(f"[PASSWORD RESET OTP] {admin['email']}: {otp}")
-
-    try:
-        await asyncio.to_thread(
-            send_otp_email, admin["email"], otp, admin.get("name", "Admin")
-        )
-    except Exception as e:
-        print(f"[EMAIL ERROR] {admin['email']}: {e}")
-
-    return {"message": "If an account with that email exists, an OTP has been sent."}
-
-
-# ==================================================
-# ADMIN RESET PASSWORD
-# ==================================================
 
 @router.post("/admin/reset-password")
 async def admin_reset_password(payload: ResetPasswordRequest):
-    admin = await db.users.find_one({"email": payload.email, "role": "admin"})
-    if not admin:
-        raise HTTPException(status_code=404, detail="Admin not found")
-
-    db_otp = admin.get("reset_otp")
-    db_expiry = admin.get("reset_otp_expiry")
-
-    if not db_otp or not db_expiry:
-        raise HTTPException(status_code=400, detail="No reset OTP found. Please request a new one.")
-
-    if datetime.utcnow() > db_expiry:
-        raise HTTPException(status_code=400, detail="OTP has expired. Please request a new one.")
-
-    if db_otp != payload.otp:
-        raise HTTPException(status_code=400, detail="Invalid OTP code.")
-
-    await db.users.update_one(
-        {"_id": admin["_id"]},
-        {
-            "$set": {"password": await asyncio.to_thread(hash_password, payload.new_password)},
-            "$unset": {"reset_otp": "", "reset_otp_expiry": ""}
-        }
-    )
-
-    return {"message": "Password reset successfully. You can now login with your new password."}
-
+    return await _finish_reset(payload.email, payload.otp, payload.new_password, "admin")

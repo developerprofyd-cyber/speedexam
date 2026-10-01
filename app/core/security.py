@@ -1,8 +1,9 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, HTTPException, Query, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from jose import jwt, JWTError
+import jwt
+from jwt import PyJWTError as JWTError
 from passlib.context import CryptContext
 
 from app.core.config import settings
@@ -48,7 +49,7 @@ def create_access_token(
         minutes = max(configured, SESSION_TOKEN_DAYS * 24 * 60)
         expires_delta = timedelta(minutes=minutes)
 
-    expire = datetime.utcnow() + expires_delta
+    expire = datetime.now(timezone.utc) + expires_delta
 
     to_encode.update({"exp": expire})
 
@@ -59,19 +60,29 @@ def create_access_token(
     )
 
 
-def _decode_token(credentials: HTTPAuthorizationCredentials) -> dict:
+def decode_session_token(raw: str) -> dict | None:
+    """Decode a login/session JWT, or return None.
+
+    Signup and unsubscribe links are signed with the same key but carry a
+    `purpose` claim; they are never accepted as a login.
+    """
     try:
-        payload = jwt.decode(
-            credentials.credentials,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM]
-        )
-        return payload
+        payload = jwt.decode(raw, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
     except JWTError:
+        return None
+    if payload.get("purpose"):
+        return None
+    return payload
+
+
+def _decode_token(credentials: HTTPAuthorizationCredentials) -> dict:
+    payload = decode_session_token(credentials.credentials)
+    if payload is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired token"
         )
+    return payload
 
 
 def get_current_org(
@@ -126,16 +137,8 @@ async def try_get_admin(token: str | None) -> bool:
     if not token:
         return False
 
-    try:
-        payload = jwt.decode(
-            token,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM]
-        )
-    except JWTError:
-        return False
-
-    return payload.get("role") == "admin"
+    payload = decode_session_token(token)
+    return bool(payload) and payload.get("role") == "admin"
 
 
 def get_current_user(
@@ -164,10 +167,10 @@ def get_token_from_header_or_query(
     raw = credentials.credentials if credentials else token
     if not raw:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    try:
-        return jwt.decode(raw, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-    except JWTError:
+    payload = decode_session_token(raw)
+    if payload is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
+    return payload
 
 
 def viewer_is_admin(
@@ -180,12 +183,5 @@ def viewer_is_admin(
     """
     if not credentials:
         return False
-    try:
-        payload = jwt.decode(
-            credentials.credentials,
-            settings.JWT_SECRET_KEY,
-            algorithms=[settings.JWT_ALGORITHM],
-        )
-    except JWTError:
-        return False
-    return payload.get("role") == "admin"
+    payload = decode_session_token(credentials.credentials)
+    return bool(payload) and payload.get("role") == "admin"
