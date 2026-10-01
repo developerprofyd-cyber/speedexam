@@ -22,6 +22,13 @@ payment lands, and released if the customer abandons checkout.
 
     coupons.uses_count      — confirmed uses
     coupons.reserved_count  — checkouts in progress
+
+A student can also bring a coupon to sign-up (typically by scanning its QR
+code). That leaves a "pending" row — signed up, not paid — which turns into
+the checkout's row when they pay, so each person has one row per coupon:
+
+    pending → reserved (at checkout) → redeemed (paid)
+                    ↘ back to pending if the checkout is abandoned
 """
 
 from __future__ import annotations
@@ -219,6 +226,8 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
         "wallet_applied_cents": 0,
         "total_cents": 0,
         "notes": [],
+        # Coupon brought to sign-up (QR code) — the billing page applies it.
+        "signup_coupon": None,
     }
 
     if payer_type == "organization":
@@ -242,6 +251,7 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
     student = None
     if payer_type == "student":
         student = await db.users.find_one({"_id": _oid(payer_id)}) or {}
+        quote["signup_coupon"] = student.get("signup_coupon")
         referral = await referrals.pending_referral_for(student)
         if referral:
             quote["referral_id"] = str(referral["_id"])
@@ -364,6 +374,29 @@ async def reserve_coupon(quote: dict, payer: dict) -> dict | None:
             "This coupon code has just been fully used. Try again in a little while or remove it."
         )
 
+    figures = {
+        "quantity": quote["quantity"],
+        "currency": quote["currency"],
+        "original_amount": quote["subtotal_cents"] / 100,
+        "discount_amount": promo["discount_cents"] / 100,
+        "bonus_seats": promo.get("bonus_seats", 0),
+        "final_amount": quote["total_cents"] / 100,
+    }
+
+    # Signed up with this coupon? Move that row along rather than adding one.
+    pending = await db.coupon_redemptions.find_one_and_update(
+        {
+            "coupon_id": coupon_id,
+            "payer_type": payer["payer_type"],
+            "payer_id": str(payer["payer_id"]),
+            "status": "pending",
+        },
+        {"$set": {**figures, "status": "reserved", "reserved_at": datetime.utcnow()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if pending:
+        return pending
+
     who = await payer_identity(payer["payer_type"], payer["payer_id"])
     record = {
         "coupon_id": coupon_id,
@@ -397,9 +430,14 @@ async def attach_redemption(redemption_id, *, payment_id: str, stripe_session_id
 
 
 async def release_redemption(redemption_id) -> None:
+    """Checkout abandoned. A sign-up coupon goes back to pending; others are released."""
+    row = await db.coupon_redemptions.find_one({"_id": redemption_id, "status": "reserved"})
+    if not row:
+        return
+    back_to = "pending" if row.get("source") == "signup" else "released"
     row = await db.coupon_redemptions.find_one_and_update(
         {"_id": redemption_id, "status": "reserved"},
-        {"$set": {"status": "released", "released_at": datetime.utcnow()}},
+        {"$set": {"status": back_to, "released_at": datetime.utcnow()}},
     )
     if row:
         await db.coupons.update_one({"_id": row["coupon_id"]}, {"$inc": {"reserved_count": -1}})
@@ -409,7 +447,7 @@ async def confirm_redemption(redemption_id) -> None:
     """The payment went through: count the use. Safe to call more than once."""
     now = datetime.utcnow()
     row = await db.coupon_redemptions.find_one_and_update(
-        {"_id": redemption_id, "status": {"$in": ["reserved", "released"]}},
+        {"_id": redemption_id, "status": {"$in": ["reserved", "released", "pending"]}},
         {"$set": {"status": "redeemed", "redeemed_at": now}},
     )
     if not row:
@@ -418,6 +456,85 @@ async def confirm_redemption(redemption_id) -> None:
     if row["status"] == "reserved":
         inc["reserved_count"] = -1
     await db.coupons.update_one({"_id": row["coupon_id"]}, {"$inc": inc})
+    if row.get("payer_type") == "student" and _oid(row.get("payer_id")):
+        # Used — stop suggesting it on the billing page.
+        await db.users.update_one(
+            {"_id": _oid(row["payer_id"]), "signup_coupon": row.get("code")},
+            {"$unset": {"signup_coupon": ""}},
+        )
+
+
+# ── Sign-up coupons (QR code) ────────────────────────────────────────────────
+
+async def check_public_coupon(code: str, *, count_scan: bool = False) -> dict:
+    """
+    For the sign-up page: is this a coupon a new student can use?
+
+    `count_scan` adds one to the coupon's QR scan count, so the admin sees
+    scans → sign-ups → payments.
+    """
+    code = normalize_code(code)
+    coupon = await db.coupons.find_one({"code": code}) if code else None
+    if coupon and count_scan:
+        await db.coupons.update_one({"_id": coupon["_id"]}, {"$inc": {"qr_scans": 1}})
+    try:
+        coupon = await find_usable_coupon(code, payer_type="student", payer_id="")
+    except PromoError as exc:
+        return {"valid": False, "message": str(exc)}
+    return {
+        "valid": True,
+        "code": coupon["code"],
+        "name": coupon.get("name"),
+        "summary": describe_coupon(coupon),
+    }
+
+
+async def attach_signup_coupon(user: dict, code: str | None) -> None:
+    """
+    A new student signed up with a coupon: remember it and record them as
+    "pending" — signed up, not paid. It becomes a real use only at payment.
+
+    An invalid code is ignored; it must never stop a sign-up.
+    """
+    code = normalize_code(code)
+    if not code:
+        return
+    try:
+        payer = {
+            "payer_type": "student",
+            "payer_id": str(user["_id"]),
+            "email": user.get("email"),
+            "country": user.get("country"),
+        }
+        try:
+            coupon = await find_usable_coupon(code, payer_type="student", payer_id=payer["payer_id"])
+            quote = await build_quote(payer, code)
+        except PromoError:
+            return
+        promo = quote["promotion"] or {}
+        await db.users.update_one({"_id": user["_id"]}, {"$set": {"signup_coupon": coupon["code"]}})
+        await db.coupon_redemptions.insert_one({
+            "coupon_id": coupon["_id"],
+            "code": coupon["code"],
+            "coupon_name": coupon.get("name"),
+            "payer_type": "student",
+            "payer_id": payer["payer_id"],
+            "payer_name": user.get("name"),
+            "payer_email": user.get("email"),
+            "quantity": 1,
+            "currency": quote["currency"],
+            "original_amount": quote["subtotal_cents"] / 100,
+            "discount_amount": promo.get("discount_cents", 0) / 100,
+            "bonus_seats": 0,
+            "final_amount": quote["total_cents"] / 100,
+            "payment_id": None,
+            "stripe_session_id": None,
+            "source": "signup",
+            "status": "pending",
+            "created_at": datetime.utcnow(),
+        })
+    except Exception:  # noqa: BLE001 - never block a sign-up over a coupon
+        logger.exception("Could not record sign-up coupon for %s", user.get("email"))
 
 
 # ── Payment hook ─────────────────────────────────────────────────────────────

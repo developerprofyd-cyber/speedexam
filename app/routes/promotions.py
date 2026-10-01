@@ -6,6 +6,7 @@ Customer endpoints
 ──────────────────
 POST /promotions/quote            → live price for the billing page (coupon optional)
 GET  /promotions/referral/{code}  → public: is this referral link valid? (sign-up banner)
+GET  /promotions/coupon/{code}    → public: is this coupon valid for a new student? (QR sign-up)
 GET  /promotions/referrals/me     → student: my link, my friends, my refunds
 
 Admin endpoints (/admin/promotions/…)
@@ -32,7 +33,8 @@ from app.routes.payments import _get_current_payer
 from app.services import referrals
 from app.services.quiz_schedule import utc_iso
 from app.services.promotions import (
-    PromoError, audit, build_quote, coupon_state, describe_coupon, quote_public,
+    PromoError, audit, build_quote, check_public_coupon, coupon_state, describe_coupon,
+    quote_public,
 )
 
 router = APIRouter(prefix="/promotions", tags=["Promotions"])
@@ -85,6 +87,8 @@ def coupon_public(c: dict) -> dict:
         "state": coupon_state(c),
         "uses_count": int(c.get("uses_count", 0)),
         "reserved_count": int(c.get("reserved_count", 0)),
+        "qr_scans": int(c.get("qr_scans", 0)),
+        "pending_count": int(c.get("pending_count", 0)),
         "created_by": c.get("created_by"),
         "created_at": _iso(c.get("created_at")),
         "updated_at": _iso(c.get("updated_at")),
@@ -107,6 +111,7 @@ def redemption_public(r: dict) -> dict:
         "final_amount": r.get("final_amount"),
         "currency": r.get("currency", "USD"),
         "status": r.get("status"),
+        "source": r.get("source", "checkout"),
         "created_at": _iso(r.get("created_at")),
         "redeemed_at": _iso(r.get("redeemed_at")),
     }
@@ -158,6 +163,11 @@ async def check_referral(code: str):
         "referrer_first_name": referrer.get("first_name") or _short_name(referrer.get("name")),
         "discount_percent": int(program["discount_percent"]),
     }
+
+
+@router.get("/coupon/{code}", summary="Public: check a coupon from a QR code or link")
+async def check_coupon(code: str, scan: bool = Query(False, description="count a QR scan")):
+    return await check_public_coupon(code, count_scan=scan)
 
 
 _TXN_LABELS = {
@@ -292,7 +302,11 @@ async def list_coupons(
         rx = {"$regex": re.escape(search.strip()), "$options": "i"}
         query["$or"] = [{"code": rx}, {"name": rx}]
     rows = await db.coupons.find(query).sort("created_at", -1).to_list(length=1000)
-    items = [coupon_public(c) for c in rows]
+    pending = {r["_id"]: r["n"] for r in await db.coupon_redemptions.aggregate([
+        {"$match": {"status": {"$in": ["pending", "reserved"]}, "source": "signup"}},
+        {"$group": {"_id": "$coupon_id", "n": {"$sum": 1}}},
+    ]).to_list(length=1000)}
+    items = [coupon_public({**c, "pending_count": pending.get(c["_id"], 0)}) for c in rows]
     if state:
         items = [c for c in items if c["state"] == state]
     return {"items": items, "total": len(items)}
@@ -353,6 +367,14 @@ async def get_coupon(coupon_id: str):
         stats["students" if row["_id"] == "student" else "organizations"] += row["uses"]
     stats["discount"] = round(stats["discount"], 2)
     stats["revenue"] = round(stats["revenue"], 2)
+    # QR funnel: scans → signed up with the coupon → paid.
+    stats["qr_scans"] = int(coupon.get("qr_scans", 0))
+    stats["signups"] = await db.coupon_redemptions.count_documents(
+        {"coupon_id": coupon["_id"], "source": "signup"}
+    )
+    stats["pending"] = await db.coupon_redemptions.count_documents(
+        {"coupon_id": coupon["_id"], "source": "signup", "status": {"$in": ["pending", "reserved"]}}
+    )
 
     history = await db.promotion_audit.find({"coupon_id": coupon["_id"]}).sort("created_at", -1).to_list(length=100)
     return {
@@ -418,6 +440,7 @@ async def delete_coupon(coupon_id: str, admin: dict = Depends(get_current_admin)
     if not coupon or coupon.get("status") == "deleted":
         raise HTTPException(status_code=404, detail="Coupon not found")
 
+    await db.users.update_many({"signup_coupon": coupon["code"]}, {"$unset": {"signup_coupon": ""}})
     used = await db.coupon_redemptions.count_documents(
         {"coupon_id": oid, "status": {"$in": ["redeemed", "reserved"]}}
     )
@@ -443,7 +466,9 @@ async def list_redemptions(
     coupon_id: str | None = Query(None),
     search: str | None = Query(None, description="name, email or code"),
     payer_type: str | None = Query(None),
-    status: str | None = Query("redeemed", description="redeemed|reserved|released|all"),
+    status: str | None = Query(
+        "redeemed,pending", description="comma list of redeemed|pending|reserved|released, or all"
+    ),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=1000),
 ):
@@ -451,7 +476,8 @@ async def list_redemptions(
     if coupon_id:
         query["coupon_id"] = _oid_or_404(coupon_id, "Coupon")
     if status and status != "all":
-        query["status"] = status
+        wanted = [s.strip() for s in status.split(",") if s.strip()]
+        query["status"] = wanted[0] if len(wanted) == 1 else {"$in": wanted}
     if payer_type in ("student", "organization"):
         query["payer_type"] = payer_type
     if search and search.strip():

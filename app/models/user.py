@@ -244,6 +244,8 @@ class SignupComplete(BaseModel):
     profile: UserCreate
     # From a friend's link (/register?ref=CODE). Unknown codes are ignored.
     referral_code: Optional[str] = Field(None, max_length=40)
+    # Coupon brought to sign-up (QR code). Recorded as pending until they pay.
+    coupon_code: Optional[str] = Field(None, max_length=40)
 
 
 class OTPVerify(BaseModel):

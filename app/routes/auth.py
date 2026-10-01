@@ -24,6 +24,7 @@ from app.core.config import settings
 from app.core.otp import check_code, clear_fields, issue_fields, new_code, recently_sent
 from app.core.schooling import normalize_country, normalize_school_level, schooling_options, extract_level
 from app.services.referrals import attach_on_signup as attach_referral_on_signup
+from app.services.promotions import attach_signup_coupon
 
 logger = logging.getLogger(__name__)
 
@@ -482,6 +483,9 @@ async def complete_student_registration(payload: SignupComplete):
     # Came through a friend's link → they get the referral discount at payment.
     if payload.referral_code:
         await attach_referral_on_signup(doc, payload.referral_code)
+    # Scanned a coupon's QR code → applied automatically when they pay.
+    if payload.coupon_code:
+        await attach_signup_coupon(doc, payload.coupon_code)
 
     return {
         "message": "Email verified successfully.",
