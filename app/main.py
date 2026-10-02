@@ -33,6 +33,7 @@ from .routes.blogs import router as blogs_router
 from .routes.groups import router as groups_router
 from .routes.admin import router as admin_router
 from .routes.sessions import router as sessions_router
+from .routes.competition_dates import router as competition_dates_router
 from .routes.email_prefs import router as email_prefs_router
 from .routes.chapter_videos import router as chapter_videos_router
 from .routes.promotions import router as promotions_router, admin_router as promotions_admin_router
@@ -221,6 +222,7 @@ app.include_router(blogs_router)
 app.include_router(groups_router)
 app.include_router(admin_router)
 app.include_router(sessions_router)
+app.include_router(competition_dates_router)
 app.include_router(email_prefs_router)
 app.include_router(chapter_videos_router)
 app.include_router(promotions_router)

@@ -110,7 +110,10 @@ class UserCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_schooling(self):
-        self.country = normalize_country(self.country)
+        raw_country = self.country
+        self.country = normalize_country(raw_country)
+        if raw_country and raw_country.strip() and not self.country:
+            raise ValueError("Unknown country — please pick it from the list")
         self.year_group = normalize_school_level(self.country, self.year_group)
         self.level = extract_level(self.year_group)
         return self
@@ -180,10 +183,7 @@ class BulkStudentEntry(BaseModel):
         if self.country:
             self.country = normalize_country(self.country)
             if not self.country:
-                raise ValueError(
-                    "Country must be one of: USA, UK, Ireland, Australia, "
-                    "Canada, New Zealand"
-                )
+                raise ValueError("Unknown country — use the country's name or 2-letter code")
         self.level = extract_level(self.year_group)
         return self
 

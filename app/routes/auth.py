@@ -616,7 +616,7 @@ async def register_organization_students_csv(
     if country and not batch_country:
         raise HTTPException(
             status_code=400,
-            detail="Country must be one of: USA, UK, Ireland, Australia, Canada, New Zealand"
+            detail="Unknown country — use the country's name or 2-letter code"
         )
 
     students = []

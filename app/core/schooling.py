@@ -2,6 +2,8 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+from app.core.countries import WORLD_COUNTRIES
+
 
 @dataclass(frozen=True)
 class SchoolingConfig:
@@ -38,7 +40,9 @@ _COUNTRY_ALIASES = {
     "united kingdom": "UK",
     "england": "UK",
     "great britain": "UK",
+    "gb": "UK",
     "ireland": "Ireland",
+    "ie": "Ireland",
     "republic of ireland": "Ireland",
     "australia": "Australia",
     "au": "Australia",
@@ -47,6 +51,15 @@ _COUNTRY_ALIASES = {
     "new zealand": "New Zealand",
     "nz": "New Zealand",
 }
+
+# Every other country is open for registration too. It's stored under its
+# English name (e.g. "Pakistan") and accepted either by name or ISO code.
+# The six featured countries above keep their canonical names, so the aliases
+# win over this table.
+_WORLD_LOOKUP: Dict[str, str] = {}
+for _code, _name, _dial in WORLD_COUNTRIES:
+    _WORLD_LOOKUP[_code.lower()] = _name
+    _WORLD_LOOKUP[_name.lower()] = _name
 
 
 def normalize_country(country: Optional[str]) -> Optional[str]:
@@ -58,7 +71,11 @@ def normalize_country(country: Optional[str]) -> Optional[str]:
         return None
 
     normalized_key = normalized.lower()
-    return _COUNTRY_LOOKUP.get(normalized_key) or _COUNTRY_ALIASES.get(normalized_key)
+    return (
+        _COUNTRY_LOOKUP.get(normalized_key)
+        or _COUNTRY_ALIASES.get(normalized_key)
+        or _WORLD_LOOKUP.get(normalized_key)
+    )
 
 
 def normalize_school_level(country: Optional[str], school_level: str) -> str:
@@ -67,7 +84,7 @@ def normalize_school_level(country: Optional[str], school_level: str) -> str:
     # bulk CSV imports (e.g. an organization's roster) may not carry a country
     # at all, in which case we still accept "Grade N (Level)" / "Year N (Level)"
     # and fall back to a generous 1-13 range (the widest across every
-    # supported country) so an obvious typo like "Grade 99" is still caught.
+    # featured country) — the same fallback every non-featured country gets — so an obvious typo like "Grade 99" is still caught.
     normalized_country = normalize_country(country)
     config = SCHOOLING_CONFIGS.get(normalized_country) if normalized_country else None
 

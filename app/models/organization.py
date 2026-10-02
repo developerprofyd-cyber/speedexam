@@ -45,7 +45,10 @@ class OrgStudentCreate(BaseModel):
 
     @model_validator(mode="after")
     def _normalize(self):
-        self.country = normalize_country(self.country)
+        raw_country = self.country
+        self.country = normalize_country(raw_country)
+        if not self.country:
+            raise ValueError(f"Unknown country '{raw_country}'")
         self.year_group = normalize_school_level(self.country, self.year_group)
         self.level = extract_level(self.year_group)
         return self

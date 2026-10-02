@@ -1358,7 +1358,7 @@ async def update_student_profile(
     if payload.country is not None:
         normalized = normalize_country(payload.country)
         if not normalized:
-            raise HTTPException(status_code=400, detail="Unsupported country.")
+            raise HTTPException(status_code=400, detail="Unknown country.")
         country = normalized
         updates["country"] = normalized
 
