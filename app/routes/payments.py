@@ -515,7 +515,7 @@ async def create_checkout(
             await release_redemption(redemption["_id"])
         logger.error("Airwallex checkout failed: %s", exc)
         raise HTTPException(
-            status_code=502, detail="Payment provider unavailable. Please try again shortly.",
+            status_code=503, detail="Payment provider unavailable. Please try again shortly.",
         )
 
     record.update({"provider": "airwallex", "airwallex_payment_intent_id": session.id})
@@ -593,7 +593,7 @@ async def verify_checkout(
     except AirwallexError as exc:
         logger.error("Airwallex lookup failed for %s: %s", session_id, exc)
         raise HTTPException(
-            status_code=502, detail="Payment provider unavailable. Please try again shortly.",
+            status_code=503, detail="Payment provider unavailable. Please try again shortly.",
         )
 
     if (intent.get("status") or "").upper() != "SUCCEEDED":

@@ -124,6 +124,9 @@ class Settings(BaseSettings):
         # Allow Resend_API_KEY from .env to map to RESEND_API_KEY
         env_file_encoding = "utf-8"
         case_sensitive = False
+        # A leftover key in .env (e.g. the old STRIPE_* ones) must never stop
+        # the API from starting.
+        extra = "ignore"
 
 
 settings = Settings()

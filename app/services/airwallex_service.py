@@ -21,7 +21,7 @@ Required settings (app/core/config.py):
     AIRWALLEX_CLIENT_ID
     AIRWALLEX_API_KEY
     AIRWALLEX_WEBHOOK_SECRET
-    AIRWALLEX_ENV            -> "prod" | "demo"   (optional, default "demo")
+    AIRWALLEX_ENV            -> "prod" (also "production"/"live") | "demo"   (optional, default "demo")
 """
 
 import hashlib
@@ -40,9 +40,10 @@ from app.core.config import settings
 
 
 # ── Configure Airwallex ───────────────────────────────────────────────────────
-_ENV = str(getattr(settings, "AIRWALLEX_ENV", "demo")).lower()
+_ENV = str(getattr(settings, "AIRWALLEX_ENV", "demo")).strip().lower()
+IS_LIVE = _ENV in ("prod", "production", "live")
 
-if _ENV == "prod":
+if IS_LIVE:
     AIRWALLEX_API_BASE = "https://api.airwallex.com/api/v1"
     AIRWALLEX_CHECKOUT_BASE = "https://checkout.airwallex.com"
 else:
