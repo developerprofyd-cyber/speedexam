@@ -103,6 +103,11 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     ("blogs", [("tags", ASCENDING)], {"name": "tags_1"}),
 
     # ── payments ─────────────────────────────────────────────────────────────
+    ("payments", [("airwallex_payment_intent_id", ASCENDING)],
+     {"name": "airwallex_payment_intent_id_1"}),
+    ("payments", [("free_checkout_id", ASCENDING)], {"name": "free_checkout_id_1"}),
+    # Payments taken before the move to Airwallex — still looked up by
+    # old success links and shown on invoices.
     ("payments", [("stripe_session_id", ASCENDING)], {"name": "stripe_session_id_1"}),
     ("payments",
      [("payer_id", ASCENDING), ("payer_type", ASCENDING), ("status", ASCENDING)],

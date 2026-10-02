@@ -9,7 +9,6 @@ os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
 os.environ.setdefault("DATABASE_NAME", "testdb")
 os.environ.setdefault("JWT_SECRET_KEY", "test-secret")
 os.environ.setdefault("RESEND_API_KEY", "test-resend")
-os.environ.setdefault("STRIPE_SECRET_KEY", "test-stripe")
 os.environ.setdefault("SES_FROM_EMAIL", "test@example.com")
 
 from app.routes import blogs

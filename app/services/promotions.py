@@ -6,7 +6,7 @@ Pricing a checkout
 ──────────────────
 `build_quote` is the single place a price is worked out. The billing pages
 call it for a live preview, and checkout calls it again server-side, so what
-a customer sees is what Stripe charges.
+a customer sees is what Airwallex charges.
 
     base price → volume discount (organizations) → ONE promotion → wallet → total
 
@@ -41,15 +41,16 @@ from pymongo import ReturnDocument
 
 from app.database.mongodb import db
 from app.services import org_referrals, referrals
-from app.services.stripe_service import get_price_for_country, seat_unit_price
+from app.services.airwallex_service import get_price_for_country, seat_unit_price
 
 logger = logging.getLogger(__name__)
 
-# Stripe refuses card charges under $0.50.
-STRIPE_MIN_CHARGE_CENTS = 50
+# Smallest card charge we send to the payment provider — card fees make
+# anything below $0.50 unworkable.
+MIN_CHARGE_CENTS = 50
 
-# An abandoned checkout's reservation is released after this long — Stripe
-# Checkout sessions expire after 24 hours, so nothing can complete later.
+# An abandoned checkout's reservation is released after this long, so a
+# coupon use isn't held forever by someone who never paid.
 RESERVATION_TTL = timedelta(hours=24)
 
 
@@ -315,16 +316,16 @@ async def build_quote(payer: dict, code: str | None = None, quantity: int | None
 
     total = after_discount - quote["wallet_applied_cents"]
 
-    # Stripe can't charge less than $0.50: give back wallet first, then trim
+    # Never charge less than $0.50: give back wallet first, then trim
     # the discount, so the customer pays the minimum rather than failing.
-    if 0 < total < STRIPE_MIN_CHARGE_CENTS:
-        short = STRIPE_MIN_CHARGE_CENTS - total
+    if 0 < total < MIN_CHARGE_CENTS:
+        short = MIN_CHARGE_CENTS - total
         from_wallet = min(short, quote["wallet_applied_cents"])
         quote["wallet_applied_cents"] -= from_wallet
         short -= from_wallet
         if short and quote["promotion"]:
             quote["promotion"]["discount_cents"] -= short
-        total = STRIPE_MIN_CHARGE_CENTS
+        total = MIN_CHARGE_CENTS
 
     quote["total_cents"] = max(0, total)
     return quote
@@ -429,7 +430,7 @@ async def reserve_coupon(quote: dict, payer: dict) -> dict | None:
         "bonus_seats": promo.get("bonus_seats", 0),
         "final_amount": quote["total_cents"] / 100,
         "payment_id": None,
-        "stripe_session_id": None,
+        "checkout_id": None,
         "status": "reserved",
         "created_at": datetime.utcnow(),
     }
@@ -438,10 +439,10 @@ async def reserve_coupon(quote: dict, payer: dict) -> dict | None:
     return record
 
 
-async def attach_redemption(redemption_id, *, payment_id: str, stripe_session_id: str) -> None:
+async def attach_redemption(redemption_id, *, payment_id: str, checkout_id: str) -> None:
     await db.coupon_redemptions.update_one(
         {"_id": redemption_id},
-        {"$set": {"payment_id": payment_id, "stripe_session_id": stripe_session_id}},
+        {"$set": {"payment_id": payment_id, "checkout_id": checkout_id}},
     )
 
 
@@ -544,7 +545,7 @@ async def attach_signup_coupon(user: dict, code: str | None) -> None:
             "bonus_seats": 0,
             "final_amount": quote["total_cents"] / 100,
             "payment_id": None,
-            "stripe_session_id": None,
+            "checkout_id": None,
             "source": "signup",
             "status": "pending",
             "created_at": datetime.utcnow(),

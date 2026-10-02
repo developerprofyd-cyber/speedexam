@@ -55,8 +55,12 @@ class Settings(BaseSettings):
     RESEND_API_KEY: str
     RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
 
-    STRIPE_SECRET_KEY: str
-    STRIPE_WEBHOOK_SECRET: str
+    # Airwallex credentials are server-side secrets. AIRWALLEX_ENV is "prod"
+    # for live payments; anything else uses the Airwallex demo environment.
+    AIRWALLEX_CLIENT_ID: Optional[str] = None
+    AIRWALLEX_API_KEY: Optional[str] = None
+    AIRWALLEX_ENV: str = "demo"
+    AIRWALLEX_WEBHOOK_SECRET: Optional[str] = None
     AWS_ACCESS_KEY_ID: Optional[str] = None
     AWS_SECRET_ACCESS_KEY: Optional[str] = None
     AWS_REGION: str = "ap-south-1"

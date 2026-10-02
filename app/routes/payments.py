@@ -5,7 +5,7 @@ Payment routes for QuestX.
 Endpoints
 ─────────
 GET  /payments/pricing            → Public pricing table (no auth)
-POST /payments/checkout           → Create a Stripe Checkout session (JWT required)
+POST /payments/checkout           → Create an Airwallex checkout (JWT required)
 GET  /payments/status             → Payment/subscription status for current user (JWT)
 
 Who can pay
@@ -21,13 +21,13 @@ receives  subscription_status: "active".
 """
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from uuid import uuid4
 import asyncio
 import io
 import logging
 import re
 
-import stripe as stripe_lib
 from bson import ObjectId
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -47,10 +47,13 @@ from app.services.promotions import (
     PromoError, attach_redemption, build_quote, on_payment_paid,
     release_payer_reservations, release_redemption, reserve_coupon,
 )
-from app.services.stripe_service import (
+from app.services.airwallex_service import (
+    AirwallexError,
+    SignatureVerificationError,
     all_pricing,
     create_checkout_session,
     create_seat_checkout_session,
+    retrieve_payment_intent,
     seat_quote,
     verify_webhook,
 )
@@ -119,13 +122,13 @@ async def _mark_payment_paid(
     currency: str | None = None,
     now: datetime | None = None,
 ) -> dict:
-    """Persist a successful Stripe payment and activate the payer subscription."""
+    """Persist a successful payment and activate the payer subscription."""
     now = now or datetime.utcnow()
     amount_total = amount_total or payment.get("amount_cents")
     currency = (currency or payment.get("currency") or "usd").upper()
 
     await db.payments.update_one(
-        {"stripe_session_id": payment["stripe_session_id"]},
+        {"_id": payment["_id"]},
         {"$set": {
             "status": "paid",
             "paid_at": now,
@@ -156,7 +159,7 @@ async def _mark_payment_paid(
         await db.organizations.update_one({"_id": ObjectId(payer_id)}, update)
 
     # Invoice + payment confirmation, with the PDF attached.
-    fresh = await db.payments.find_one({"stripe_session_id": payment["stripe_session_id"]})
+    fresh = await db.payments.find_one({"_id": payment["_id"]})
     await issue_invoice_and_notify(fresh or payment)
 
     # Coupon use, wallet and referral bookkeeping. The customer has paid, so
@@ -164,13 +167,43 @@ async def _mark_payment_paid(
     try:
         await on_payment_paid(fresh or payment)
     except Exception:  # noqa: BLE001
-        logger.exception("Promotion bookkeeping failed for %s", payment.get("stripe_session_id"))
+        logger.exception("Promotion bookkeeping failed for payment %s", payment.get("_id"))
 
     return {
         "status": "paid",
         "subscription_status": "active",
         "seats_added": int(payment.get("seats") or 0),
     }
+
+
+async def _confirm_airwallex_payment(payment: dict, intent: dict) -> dict:
+    """Confirm a successful Airwallex intent against the server-side quote."""
+    expected_amount = payment.get("amount_cents")
+    amount = intent.get("amount")
+    if amount is not None:
+        try:
+            amount_cents = int(
+                (Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            )
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid Airwallex payment amount") from exc
+        if expected_amount is not None and amount_cents != int(expected_amount):
+            raise HTTPException(status_code=400, detail="Airwallex payment amount mismatch")
+    else:
+        amount_cents = expected_amount
+
+    currency = (intent.get("currency") or payment.get("currency") or "USD").upper()
+    expected_currency = (payment.get("currency") or currency).upper()
+    if currency != expected_currency:
+        raise HTTPException(status_code=400, detail="Airwallex payment currency mismatch")
+
+    return await _mark_payment_paid(
+        payment,
+        payer_type=payment["payer_type"],
+        payer_id=payment["payer_id"],
+        amount_total=amount_cents,
+        currency=currency,
+    )
 
 
 def _school_discount_percent(student_count: int) -> int:
@@ -310,15 +343,16 @@ async def send_unpaid_student_reminders(admin: dict = Depends(get_current_admin)
     }
 
 
-# 2. Create Stripe Checkout Session
+# 2. Create Airwallex checkout
 # ─────────────────────────────────────────────────────────────────────────────
-@router.post("/checkout", summary="Create a Stripe Checkout session")
+@router.post("/checkout", summary="Create an Airwallex checkout")
 async def create_checkout(
     body: CreateCheckoutRequest,
     payer: dict = Depends(_get_current_payer),
 ):
     """
-    Creates a Stripe Checkout session for the authenticated student or organization.
+    Creates an Airwallex checkout (PaymentIntent + hosted payment page) for
+    the authenticated student or organization.
 
     - Country is taken from the payer's profile.
     - Optionally, the frontend can pass `country` in the request body to override.
@@ -431,12 +465,12 @@ async def create_checkout(
     # ── Fully covered by discounts: nothing to charge ────────────────────────
     if total_cents == 0:
         session_id = f"free_{uuid4().hex}"
-        record.update({"stripe_session_id": session_id, "free_checkout": True})
+        record.update({"provider": "free", "free_checkout_id": session_id, "free_checkout": True})
         result = await db.payments.insert_one(record)
         record["_id"] = result.inserted_id
         if redemption:
             await attach_redemption(
-                redemption["_id"], payment_id=str(result.inserted_id), stripe_session_id=session_id,
+                redemption["_id"], payment_id=str(result.inserted_id), checkout_id=session_id,
             )
         await _mark_payment_paid(
             record, payer_type=payer_type, payer_id=payer_id, amount_total=0, currency=currency,
@@ -450,7 +484,7 @@ async def create_checkout(
             "seats": record.get("seats"),
         }
 
-    # ── Stripe Checkout ──────────────────────────────────────────────────────
+    # ── Airwallex checkout ───────────────────────────────────────────────────
     promo_label = (promo or {}).get("label")
     extra_metadata = {"promo_code": promo["code"]} if promo and promo.get("code") else {}
     try:
@@ -476,21 +510,29 @@ async def create_checkout(
                 promo_label=promo_label,
                 extra_metadata=extra_metadata,
             )
-    except stripe_lib.error.StripeError as exc:
+    except AirwallexError as exc:
         if redemption:
             await release_redemption(redemption["_id"])
-        raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
+        logger.error("Airwallex checkout failed: %s", exc)
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable. Please try again shortly.",
+        )
 
-    record["stripe_session_id"] = session.id
+    record.update({"provider": "airwallex", "airwallex_payment_intent_id": session.id})
     result = await db.payments.insert_one(record)
     if redemption:
         await attach_redemption(
-            redemption["_id"], payment_id=str(result.inserted_id), stripe_session_id=session.id,
+            redemption["_id"], payment_id=str(result.inserted_id), checkout_id=session.id,
         )
 
     response = {
         "checkout_url": session.url,
         "session_id": session.id,
+        "payment_intent_id": session.id,
+        # The frontend opens the hosted payment page with Airwallex.js,
+        # which needs the intent's client secret.
+        "client_secret": session.client_secret,
+        "payment_method": "airwallex",
         "amount": total_cents / 100,
         "currency": currency.upper(),
     }
@@ -507,25 +549,32 @@ async def create_checkout(
     return response
 
 
-# 3. Verify a Checkout session (replaces the webhook confirmation step)
+# 3. Verify a checkout (also reconciles missed webhooks)
 # ─────────────────────────────────────────────────────────────────────────────
-@router.post("/verify/{session_id}", summary="Verify a Stripe Checkout session")
+@router.post("/verify/{session_id}", summary="Verify an Airwallex checkout")
 async def verify_checkout(
     session_id: str,
     payer: dict = Depends(_get_current_payer),
 ):
     """
-    Call this from your frontend's success-redirect page (e.g. after Stripe
-    sends the user back to /payment/success?session_id=...).
+    Call this from your frontend's success-redirect page (e.g. after Airwallex
+    sends the user back to /payment/success?session_id=<payment intent id>).
 
-    Looks up the session directly with Stripe (no webhook needed), and if it's
-    actually paid, marks the payment record as paid and activates the payer's
-    subscription. Safe to call multiple times — it's a no-op if already paid.
+    Looks up the PaymentIntent directly with Airwallex, and if it SUCCEEDED,
+    marks the payment record as paid and activates the payer's subscription.
+    Safe to call multiple times — it's a no-op if already paid.
     """
     payer_type = payer["payer_type"]
     payer_id = payer["payer_id"]
 
-    payment = await db.payments.find_one({"stripe_session_id": session_id})
+    payment = await db.payments.find_one({
+        "$or": [
+            {"airwallex_payment_intent_id": session_id},
+            {"free_checkout_id": session_id},
+            # Payments taken before the move to Airwallex
+            {"stripe_session_id": session_id},
+        ]
+    })
     if not payment:
         raise HTTPException(status_code=404, detail="Payment record not found")
 
@@ -536,75 +585,73 @@ async def verify_checkout(
     if payment["status"] == "paid":
         return {"status": "paid", "subscription_status": "active", "already_confirmed": True}
 
+    if not payment.get("airwallex_payment_intent_id"):
+        return {"status": payment["status"], "subscription_status": "inactive"}
+
     try:
-        session = stripe_lib.checkout.Session.retrieve(session_id)
-    except stripe_lib.error.StripeError as exc:
-        raise HTTPException(status_code=502, detail=f"Stripe error: {exc.user_message}")
+        intent = retrieve_payment_intent(payment["airwallex_payment_intent_id"])
+    except AirwallexError as exc:
+        logger.error("Airwallex lookup failed for %s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable. Please try again shortly.",
+        )
 
-    if session.payment_status != "paid":
-        return {"status": session.payment_status, "subscription_status": "inactive"}
+    if (intent.get("status") or "").upper() != "SUCCEEDED":
+        return {"status": payment["status"], "subscription_status": "inactive"}
 
-    now = datetime.utcnow()
-    amount_total = session.amount_total or payment["amount_cents"]
-    currency = (session.currency or payment["currency"]).upper()
-
-    return await _mark_payment_paid(
-        payment,
-        payer_type=payer_type,
-        payer_id=payer_id,
-        amount_total=amount_total,
-        currency=currency,
-        now=now,
-    )
+    return await _confirm_airwallex_payment(payment, intent)
 
 
-# 4. Stripe webhook endpoint
+# 4. Airwallex webhook endpoint
 # ─────────────────────────────────────────────────────────────────────────────
-@router.post("/webhook", summary="Handle Stripe checkout completion", include_in_schema=False)
-async def stripe_webhook(
+@router.post("/airwallex/webhook", summary="Handle Airwallex payment completion", include_in_schema=False)
+async def airwallex_webhook(
     request: Request,
-    stripe_signature: str = Header(..., alias="stripe-signature"),
+    timestamp: str = Header(..., alias="x-timestamp"),
+    signature: str = Header(..., alias="x-signature"),
 ):
     """
-    Receive Stripe webhook events and mark payments as paid when checkout
-    completes successfully.
+    Receive Airwallex webhook events, verify the raw signed payload and mark
+    payments as paid when a PaymentIntent succeeds.
     """
+    if not settings.AIRWALLEX_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Airwallex webhook secret is not configured")
+
     payload = await request.body()
-
     try:
-        event = verify_webhook(payload, stripe_signature)
-    except stripe_lib.error.SignatureVerificationError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid Stripe signature: {exc}")
+        event = verify_webhook(payload, signature, timestamp)
+    except SignatureVerificationError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid Airwallex webhook: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid Airwallex webhook payload") from exc
 
-    if event.type not in {
-        "checkout.session.completed",
-        "checkout.session.async_payment_succeeded",
-    }:
-        return {"received": True, "ignored": event.type}
+    if event.get("name") != "payment_intent.succeeded":
+        return {"received": True, "ignored": event.get("name")}
 
-    session = event.data.object
-    session_id = getattr(session, "id", None)
-    if not session_id:
-        raise HTTPException(status_code=400, detail="Missing Stripe session id")
+    event_id = event.get("id")
+    intent_id = ((event.get("data") or {}).get("object") or {}).get("id")
+    if not event_id or not intent_id:
+        raise HTTPException(status_code=400, detail="Missing Airwallex event or payment intent id")
 
-    payment = await db.payments.find_one({"stripe_session_id": session_id})
+    payment = await db.payments.find_one({"airwallex_payment_intent_id": intent_id})
     if not payment:
         return {"received": True, "status": "ignored"}
-
-    if payment.get("status") == "paid":
+    if payment.get("status") == "paid" or event_id in payment.get("airwallex_event_ids", []):
         return {"received": True, "status": "already_paid"}
 
-    amount_total = getattr(session, "amount_total", None) or payment.get("amount_cents")
-    currency = getattr(session, "currency", None) or payment.get("currency")
-
+    # The amount is taken from the server-created payment record, never the
+    # event payload. This matches the amount approved at checkout.
     await _mark_payment_paid(
         payment,
-        payer_type=payment.get("payer_type"),
-        payer_id=payment.get("payer_id"),
-        amount_total=amount_total,
-        currency=currency,
+        payer_type=payment["payer_type"],
+        payer_id=payment["payer_id"],
+        amount_total=payment.get("amount_cents"),
+        currency=payment.get("currency"),
     )
-
+    await db.payments.update_one(
+        {"_id": payment["_id"]},
+        {"$addToSet": {"airwallex_event_ids": event_id}},
+    )
     return {"received": True, "status": "paid"}
 
 
@@ -624,20 +671,20 @@ async def payment_status(payer: dict = Depends(_get_current_payer)):
         sort=[("created_at", -1)],
     )
 
-    if pending_payment and pending_payment.get("stripe_session_id"):
+    if pending_payment and pending_payment.get("airwallex_payment_intent_id"):
         try:
-            session = stripe_lib.checkout.Session.retrieve(pending_payment["stripe_session_id"])
-        except stripe_lib.error.StripeError:
-            session = None
+            intent = retrieve_payment_intent(pending_payment["airwallex_payment_intent_id"])
+        except AirwallexError:
+            intent = None
 
-        if session and session.payment_status == "paid":
-            await _mark_payment_paid(
-                pending_payment,
-                payer_type=payer_type,
-                payer_id=payer_id,
-                amount_total=session.amount_total or pending_payment.get("amount_cents"),
-                currency=(session.currency or pending_payment.get("currency") or "usd").upper(),
-            )
+        if intent and (intent.get("status") or "").upper() == "SUCCEEDED":
+            try:
+                await _confirm_airwallex_payment(pending_payment, intent)
+            except HTTPException:
+                logger.warning(
+                    "Airwallex intent %s did not match its payment record",
+                    pending_payment["airwallex_payment_intent_id"],
+                )
 
     # Fetch the most recent paid record
     last_payment = await db.payments.find_one(
@@ -670,6 +717,7 @@ async def payment_status(payer: dict = Depends(_get_current_payer)):
                 else None
             ),
             "stripe_session_id": last_payment.get("stripe_session_id"),
+            "airwallex_payment_intent_id": last_payment.get("airwallex_payment_intent_id"),
         })
 
     if payer_type == "organization":
@@ -741,6 +789,7 @@ async def payment_history(payer: dict = Depends(_get_current_payer)):
             "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
             "paid_at": r["paid_at"].isoformat() if r.get("paid_at") else None,
             "stripe_session_id": r.get("stripe_session_id"),
+            "airwallex_payment_intent_id": r.get("airwallex_payment_intent_id"),
         })
     return out
 

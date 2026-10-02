@@ -221,6 +221,8 @@ def _payment_method(payment: dict) -> tuple[str, str | None]:
         return "Offline payment recorded by Quest X administrator", payment.get("note")
     if payment.get("free_checkout"):
         return "No charge — fully covered by discount", None
+    if payment.get("airwallex_payment_intent_id"):
+        return "Card payment via Airwallex", payment.get("airwallex_payment_intent_id")
     if payment.get("stripe_session_id"):
         return "Card payment via Stripe", payment.get("stripe_session_id")
     return "Card payment", None

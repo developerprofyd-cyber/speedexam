@@ -315,94 +315,6 @@ def _create_pdf(rows, title="Student Results"):
     return buffer
 
 
-def _create_certificate_pdf(student, quiz, submission):
-    buffer = BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=letter,
-        leftMargin=50,
-        rightMargin=50,
-        topMargin=50,
-        bottomMargin=50
-    )
-
-    style_title = ParagraphStyle(
-        name="Title",
-        fontSize=28,
-        leading=32,
-        alignment=1,
-        spaceAfter=24,
-        textColor=colors.darkblue
-    )
-    style_subtitle = ParagraphStyle(
-        name="Subtitle",
-        fontSize=14,
-        leading=18,
-        alignment=1,
-        textColor=colors.black
-    )
-    style_body = ParagraphStyle(
-        name="Body",
-        fontSize=12,
-        leading=16,
-        alignment=1,
-        textColor=colors.black
-    )
-    style_details = ParagraphStyle(
-        name="Details",
-        fontSize=11,
-        leading=14,
-        alignment=1,
-        textColor=colors.black
-    )
-
-    percentage = submission.get("percentage", 0)
-    score = submission.get("score", 0)
-    time_taken = submission.get("time_taken", 0)
-    issued_on = datetime.utcnow().strftime("%B %d, %Y")
-
-    story = [
-        Paragraph("Certificate of Achievement", style_title),
-        Spacer(1, 12),
-        Paragraph(
-            "This is to certify that", style_subtitle
-        ),
-        Spacer(1, 12),
-        Paragraph(
-            f"<b>{pdf_text(student.get('legal_name') or student.get('name') or 'Student')}</b>", style_title
-        ),
-        Spacer(1, 18),
-        Paragraph(
-            f"has successfully completed the quiz <b>{pdf_text(quiz.get('title', 'Quiz'))}</b>.",
-            style_body
-        ),
-        Spacer(1, 18),
-        Paragraph(
-            "Details:", style_subtitle
-        ),
-        Spacer(1, 12),
-        Paragraph(
-            f"Score: <b>{score}</b> | Percentage: <b>{percentage}%</b> | Time Taken: <b>{time_taken} seconds</b>",
-            style_details
-        ),
-        Spacer(1, 24),
-        Paragraph(
-            f"Issued on {issued_on}", style_details
-        ),
-        Spacer(1, 40),
-        Paragraph(
-            "______________________________", style_body
-        ),
-        Paragraph(
-            "Authorized Signature", style_details
-        )
-    ]
-
-    doc.build(story)
-    buffer.seek(0)
-    return buffer
-
-
 # ──────────────────────────────────────────────────────────────────────────────
 # ROUTES
 # ──────────────────────────────────────────────────────────────────────────────
@@ -883,6 +795,9 @@ async def generate_certificate(
     # Reached via a plain <a href>/<iframe src> in the portal, which can't
     # attach an Authorization header — accepts the token via ?token= too.
     token: dict = Depends(get_token_from_header_or_query),
+    # inline=true shows the PDF in the portal's preview iframe; the default
+    # (attachment) is for the Download button.
+    inline: bool = Query(False),
 ):
     student = await require_self_or_admin(student_id, token)
     is_admin = token.get("role") == "admin"
@@ -918,14 +833,22 @@ async def generate_certificate(
             detail="No submission found for this student and quiz"
         )
 
-    payload = _create_certificate_pdf(student, quiz, submission)
+    from app.services.certificates import render_certificate_pdf
+    from app.services.student_accounts import official_name
+
+    payload = render_certificate_pdf(
+        student_name=official_name(student),
+        quiz_title=quiz.get("title") or "Quiz",
+        submission=submission,
+        rank=submission.get("rank") if isinstance(submission.get("rank"), int) else None,
+    )
     filename = f"{student_id}_{quiz.get('title', 'certificate').replace(' ', '_')}_certificate.pdf"
 
     return StreamingResponse(
         payload,
         media_type="application/pdf",
         headers={
-            "Content-Disposition": content_disposition(filename)
+            "Content-Disposition": content_disposition(filename, "inline" if inline else "attachment")
         }
     )
 

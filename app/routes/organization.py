@@ -18,6 +18,7 @@ from app.services.student_accounts import (
     create_pending_student, generate_password, generate_username, official_name,
 )
 from app.services.results_visibility import results_visible
+from app.services.certificates import render_certificate_pdf
 from app.services.email_prefs import should_send, unsubscribe_url
 from app.services.quiz_schedule import (
     org_students_by_quiz, org_students_for_quiz, parse_utc, utc_iso,
@@ -959,7 +960,12 @@ async def org_student_certificate(
             detail="No submission found for this student and quiz"
         )
 
-    pdf_buffer = _generate_certificate_pdf(student, quiz, submission, org.get("organization_name"))
+    pdf_buffer = render_certificate_pdf(
+        student_name=official_name(student),
+        quiz_title=quiz.get("title") or "Quiz",
+        submission=submission,
+        org_name=org.get("organization_name"),
+    )
     filename = f"{student_id}_{quiz.get('title', 'certificate').replace(' ', '_')}_certificate.pdf"
 
     return StreamingResponse(
@@ -1138,52 +1144,5 @@ def _build_pdf(rows: list, title: str = "Results") -> BytesIO:
         ("ALIGN", (0, 0), (-1, -1), "LEFT"),
     ]))
     doc.build([table])
-    buf.seek(0)
-    return buf
-
-
-def _generate_certificate_pdf(student: dict, quiz: dict, submission: dict, org_name: str = None) -> BytesIO:
-    buf = BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=letter,
-                            leftMargin=50, rightMargin=50,
-                            topMargin=50, bottomMargin=50)
-
-    title_style = ParagraphStyle("T", fontSize=26, leading=30,
-                                 alignment=1, textColor=colors.darkblue)
-    sub_style = ParagraphStyle("S", fontSize=13, leading=18, alignment=1)
-    body_style = ParagraphStyle("B", fontSize=11, leading=16, alignment=1)
-
-    story = [
-        Paragraph("Certificate of Achievement", title_style),
-        Spacer(1, 16),
-        Paragraph("This certifies that", sub_style),
-        Spacer(1, 10),
-        Paragraph(f"<b>{pdf_text(official_name(student))}</b>", title_style),
-        Spacer(1, 16),
-        Paragraph(
-            f"has successfully completed <b>{pdf_text(quiz.get('title', 'the quiz'))}</b>",
-            sub_style
-        ),
-    ]
-
-    if org_name:
-        story.append(Paragraph(f"from <b>{pdf_text(org_name)}</b>", body_style))
-
-    story += [
-        Spacer(1, 20),
-        Paragraph(
-            f"Score: <b>{submission.get('score', 0)}</b> | "
-            f"Percentage: <b>{submission.get('percentage', 0)}%</b> | "
-            f"Time: <b>{submission.get('time_taken', 0)}s</b>",
-            body_style
-        ),
-        Spacer(1, 24),
-        Paragraph(f"Issued on {datetime.utcnow().strftime('%B %d, %Y')}", body_style),
-        Spacer(1, 40),
-        Paragraph("______________________________", body_style),
-        Paragraph("Authorized Signature", body_style),
-    ]
-
-    doc.build(story)
     buf.seek(0)
     return buf

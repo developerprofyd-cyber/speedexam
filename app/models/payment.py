@@ -25,7 +25,7 @@ class PricingEntry(BaseModel):
     country: str
     currency: str
     amount: float        # human-readable (e.g. 13.00)
-    amount_cents: int    # what Stripe actually receives
+    amount_cents: int    # what the payment provider actually receives
     symbol: str
 
 
