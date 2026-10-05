@@ -970,7 +970,9 @@ async def dashboard(student_id: str, token: dict = Depends(get_current_user)):
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
-    if level and not org_id:
+    # A level quiz only reaches solo students registered under the session the
+    # admin picked for it; a level quiz with no session reaches nobody.
+    if level and not org_id and session_name:
         # Level-based auto-assignment is solo-only. Organization students only
         # gain access once their org is explicitly assigned (below), and even
         # then only if their own level matches the quiz's level.
@@ -979,7 +981,7 @@ async def dashboard(student_id: str, token: dict = Depends(get_current_user)):
             "target_ids": {"$in": [level]},
             # A level assignment created with a session_filter only reaches
             # solo students who registered under that exact session.
-            "session_filter": {"$in": [None, session_name]},
+            "session_filter": session_name,
         })
     if session_name:
         or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
@@ -1086,7 +1088,9 @@ async def available_quizzes(student_id: str, token: dict = Depends(get_current_u
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
-    if level and not org_id:
+    # A level quiz only reaches solo students registered under the session the
+    # admin picked for it; a level quiz with no session reaches nobody.
+    if level and not org_id and session_name:
         # Level-based auto-assignment is solo-only. Organization students only
         # gain access once their org is explicitly assigned (below), and even
         # then only if their own level matches the quiz's level.
@@ -1095,7 +1099,7 @@ async def available_quizzes(student_id: str, token: dict = Depends(get_current_u
             "target_ids": {"$in": [level]},
             # A level assignment created with a session_filter only reaches
             # solo students who registered under that exact session.
-            "session_filter": {"$in": [None, session_name]},
+            "session_filter": session_name,
         })
     if session_name:
         or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})
@@ -1189,11 +1193,13 @@ async def _assigned_quiz_ids_for_student(student: dict) -> set:
     or_conds = [{"target_type": "everyone"}]
     if year_group:
         or_conds.append({"target_type": "year_group", "target_ids": {"$in": [year_group]}})
-    if level and not org_id:
+    # A level quiz only reaches solo students registered under the session the
+    # admin picked for it; a level quiz with no session reaches nobody.
+    if level and not org_id and session_name:
         or_conds.append({
             "target_type": "level",
             "target_ids": {"$in": [level]},
-            "session_filter": {"$in": [None, session_name]},
+            "session_filter": session_name,
         })
     if session_name:
         or_conds.append({"target_type": "session", "target_ids": {"$in": [session_name]}})

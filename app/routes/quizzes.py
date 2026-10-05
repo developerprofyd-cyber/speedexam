@@ -378,8 +378,10 @@ async def get_quiz(
                 # Level-based auto-assignment is solo-only. Organization
                 # students only gain access via the "organization" branch
                 # below, once their org is explicitly assigned.
+                # It also needs the session the admin picked for the quiz —
+                # a level quiz with no session reaches nobody.
                 session_filter = assignment.get("session_filter")
-                if not session_filter or session_filter == session_name:
+                if session_filter and session_filter == session_name:
                     has_access = True
                     break
             elif t_type == "session" and session_name and session_name in t_ids:

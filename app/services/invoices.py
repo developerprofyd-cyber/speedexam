@@ -167,6 +167,8 @@ def _line_items(payment: dict) -> list[dict]:
         qty = int(payment.get("paid_seats") or payment.get("seats") or 1)
         unit = float(payment.get("unit_amount") or (amount / qty if qty else amount))
         description = "Quest X student licence — 1 year access per student"
+        if payment.get("offline"):
+            description += " (payment received offline)"
         discount = int(payment.get("discount_percent") or 0)
         if discount:
             description += f" (volume discount {discount}% applied)"
@@ -217,7 +219,7 @@ def _line_items(payment: dict) -> list[dict]:
 
 
 def _payment_method(payment: dict) -> tuple[str, str | None]:
-    if payment.get("purchase_type") == "manual_receipt":
+    if payment.get("purchase_type") == "manual_receipt" or payment.get("offline"):
         return "Offline payment recorded by Quest X administrator", payment.get("note")
     if payment.get("free_checkout"):
         return "No charge — fully covered by discount", None

@@ -29,12 +29,15 @@ import logging
 import re
 
 from bson import ObjectId
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import (
+    APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile,
+)
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 from app.core.config import settings
 from app.core.email import send_payment_reminder_email
+from app.core.storage import upload_file_to_storage
 from app.services.email_prefs import should_send, unsubscribe_url
 from app.core.security import _decode_token, get_current_admin, get_current_user
 from app.database.mongodb import db
@@ -790,8 +793,133 @@ async def payment_history(payer: dict = Depends(_get_current_payer)):
             "paid_at": r["paid_at"].isoformat() if r.get("paid_at") else None,
             "stripe_session_id": r.get("stripe_session_id"),
             "airwallex_payment_intent_id": r.get("airwallex_payment_intent_id"),
+            "offline": bool(r.get("offline")),
         })
     return out
+
+
+# ── Admin: offline organization payments ─────────────────────────────────────
+# When a school can't pay through Airwallex (card declined, bank transfer,
+# purchase order…) it pays offline and the admin records it here. The licences
+# land in the school's pool exactly as a card purchase would, and the
+# coordinator assigns them to students from their own portal as usual.
+
+@router.post(
+    "/admin/organizations/{org_id}/offline-payment",
+    summary="Record an offline payment for an organization and add licences",
+)
+async def admin_record_org_offline_payment(
+    org_id: str,
+    seats: int = Form(..., ge=1, le=100000, description="Student licences to add"),
+    amount: float = Form(..., gt=0, description="Amount the organization paid (USD)"),
+    note: str | None = Form(None, description="e.g. bank reference, cheque number"),
+    file: UploadFile | None = File(None, description="Optional receipt / transfer slip"),
+    admin: dict = Depends(get_current_admin),
+):
+    if not ObjectId.is_valid(org_id):
+        raise HTTPException(status_code=404, detail="Organization not found")
+    org = await db.organizations.find_one({"_id": ObjectId(org_id)})
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    receipt_url = None
+    if file is not None and file.filename:
+        content_type = file.content_type or ""
+        if not (content_type.startswith("image/") or content_type == "application/pdf"):
+            raise HTTPException(status_code=400, detail="Receipt must be an image or a PDF")
+        file_bytes = await file.read()
+        if file_bytes:
+            try:
+                receipt_url = upload_file_to_storage(
+                    file_bytes, file.filename, content_type, folder="receipts",
+                )
+            except RuntimeError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    amount_cents = int(
+        (Decimal(str(amount)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    unit_cents = int(
+        (Decimal(amount_cents) / seats).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    now = datetime.utcnow()
+
+    record = {
+        "payer_type": "organization",
+        "payer_id": org_id,
+        "email": org.get("contact_email"),
+        "currency": "USD",
+        "amount": amount_cents / 100,
+        "amount_cents": amount_cents,
+        "purchase_type": "seats",
+        "provider": "offline",
+        "offline": True,
+        "seats": seats,
+        "paid_seats": seats,
+        "bonus_seats": 0,
+        "unit_amount": unit_cents / 100,
+        "unit_amount_cents": unit_cents,
+        "discount_percent": 0,
+        "note": (note or "").strip() or None,
+        "receipt_url": receipt_url,
+        "recorded_by": admin.get("email") or admin.get("user_id"),
+        "status": "pending",
+        "created_at": now,
+    }
+    result = await db.payments.insert_one(record)
+    record["_id"] = result.inserted_id
+
+    # Same path as a card payment: marks it paid, adds the seats, activates the
+    # organization and emails the invoice.
+    await _mark_payment_paid(
+        record, payer_type="organization", payer_id=org_id,
+        amount_total=amount_cents, currency="USD", now=now,
+    )
+
+    invoice = await db.invoices.find_one({"payment_id": str(result.inserted_id)})
+    return {
+        "message": f"Payment recorded and {seats} licence(s) added to {org.get('name') or 'the organization'}.",
+        "payment_id": str(result.inserted_id),
+        "seats_added": seats,
+        "invoice_number": (invoice or {}).get("invoice_number"),
+        "licence": await _licence_summary(org_id),
+    }
+
+
+@router.get(
+    "/admin/organizations/{org_id}/payments",
+    summary="An organization's licence balance and purchases, for the admin",
+)
+async def admin_org_payments(org_id: str, admin: dict = Depends(get_current_admin)):
+    if not ObjectId.is_valid(org_id):
+        raise HTTPException(status_code=404, detail="Organization not found")
+    if not await db.organizations.find_one({"_id": ObjectId(org_id)}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    rows = (
+        await db.payments.find({
+            "payer_type": "organization", "payer_id": org_id, "status": "paid",
+        })
+        .sort("paid_at", -1)
+        .to_list(length=200)
+    )
+    return {
+        "licence": await _licence_summary(org_id),
+        "payments": [
+            {
+                "id": str(r["_id"]),
+                "seats": r.get("seats"),
+                "amount": r.get("amount_total") or r.get("amount"),
+                "currency": (r.get("currency") or "USD").upper(),
+                "offline": bool(r.get("offline")),
+                "note": r.get("note"),
+                "receipt_url": r.get("receipt_url"),
+                "recorded_by": r.get("recorded_by"),
+                "paid_at": r["paid_at"].isoformat() if r.get("paid_at") else None,
+            }
+            for r in rows
+        ],
+    }
 
 # ── Invoices ─────────────────────────────────────────────────────────────────
 # One invoice per paid payment, issued automatically when the payment lands.
@@ -809,7 +937,7 @@ async def list_invoices(payer: dict = Depends(_get_current_payer)):
             "payer_id": payer["payer_id"],
             "payer_type": payer["payer_type"],
         })
-        .sort("issued_at", -1)
+        .sort([("paid_at", -1), ("issued_at", -1)])
         .to_list(length=500)
     )
     return [invoice_public(r) for r in rows]
@@ -866,9 +994,12 @@ async def admin_list_invoices(
         ]
 
     total = await db.invoices.count_documents(query)
+    # Newest payment first. Sorting by issued_at put a late-issued invoice
+    # (one backfilled long after its payment) above payments that actually
+    # came in after it.
     rows = (
         await db.invoices.find(query)
-        .sort("issued_at", -1)
+        .sort([("paid_at", -1), ("issued_at", -1)])
         .skip(skip)
         .limit(limit)
         .to_list(length=limit)
@@ -883,6 +1014,68 @@ async def admin_list_invoices(
             "payer_name": bill.get("name"),
             "payer_email": bill.get("email") or r.get("email"),
             "payment_reference": r.get("payment_reference"),
+            # Everything on the PDF, for the expandable row.
+            "line_items": r.get("line_items") or [],
+            "subtotal": r.get("subtotal"),
+            "tax_label": r.get("tax_label"),
+            "tax_percent": r.get("tax_percent"),
+            "tax_amount": r.get("tax_amount"),
+            "amount_paid": r.get("amount_paid"),
+            "balance_due": r.get("balance_due"),
+            "bill_to": {
+                k: bill.get(k) for k in
+                ("name", "attention", "email", "address_line1", "city", "state", "country")
+            },
         })
 
-    return {"items": items, "total": total, "skip": skip, "limit": limit}
+    return {
+        "items": items,
+        "total": total,
+        "skip": skip,
+        "limit": limit,
+        "summary": await _invoice_summary(query),
+    }
+
+
+async def _invoice_summary(query: dict) -> dict:
+    """Totals across every invoice matching `query` (not just this page).
+
+    Money is kept per currency — adding USD to GBP would be meaningless.
+    """
+    now = datetime.utcnow()
+    month_start = datetime(now.year, now.month, 1)
+
+    def bucket() -> dict:
+        return {"amount": 0.0, "count": 0}
+
+    by_currency: dict[str, dict] = {}
+    seats_sold = 0
+    async for inv in db.invoices.find(
+        query,
+        {"total": 1, "currency": 1, "payer_type": 1, "paid_at": 1, "issued_at": 1,
+         "payment_method": 1, "line_items": 1},
+    ):
+        cur = (inv.get("currency") or "USD").upper()
+        amount = float(inv.get("total") or 0)
+        when = inv.get("paid_at") or inv.get("issued_at")
+        offline = (inv.get("payment_method") or "").lower().startswith("offline")
+
+        c = by_currency.setdefault(cur, {
+            "currency": cur, "all": bucket(), "this_month": bucket(),
+            "solo": bucket(), "school": bucket(), "online": bucket(), "offline": bucket(),
+        })
+        keys = ["all", "school" if inv.get("payer_type") == "organization" else "solo",
+                "offline" if offline else "online"]
+        if isinstance(when, datetime) and when >= month_start:
+            keys.append("this_month")
+        for k in keys:
+            c[k]["amount"] = round(c[k]["amount"] + amount, 2)
+            c[k]["count"] += 1
+
+        if inv.get("payer_type") == "organization":
+            for item in inv.get("line_items") or []:
+                if "licence" in (item.get("description") or "").lower():
+                    seats_sold += int(item.get("quantity") or 0)
+
+    currencies = sorted(by_currency.values(), key=lambda c: -c["all"]["amount"])
+    return {"by_currency": currencies, "licences_sold": seats_sold}

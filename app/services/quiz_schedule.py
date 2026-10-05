@@ -94,8 +94,9 @@ async def org_assignment_access(quiz: dict, student: dict) -> str:
         if t == "year_group" and year_group in ids:
             return "granted"
         if t == "level" and level and level in ids and not org_id:
+            # Needs the quiz's session too; no session → reaches nobody.
             sf = a.get("session_filter")
-            if not sf or sf == session_name:
+            if sf and sf == session_name:
                 return "granted"
         if t == "session" and session_name and session_name in ids:
             return "granted"

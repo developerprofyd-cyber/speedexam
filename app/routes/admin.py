@@ -113,8 +113,8 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
     group_ids: list[str] = []
     student_ids: set[str] = set()
     sessions: set[str] = set()
-    # Level assignments reach solo students only, optionally narrowed to one
-    # registration session — same rule as student-side access.
+    # Level assignments reach solo students only, and only those registered
+    # under the quiz's session — same rule as student-side access.
     level_clauses: list[dict] = []
 
     for a in assignments:
@@ -132,14 +132,14 @@ async def _assigned_student_count(quiz_id: str, total_students: int) -> int:
             student_ids.update(ids)
         elif t == "session":
             sessions.update(ids)
-        elif t == "level" and ids:
-            clause: dict = {
+        elif t == "level" and ids and a.get("session_filter"):
+            # A level quiz reaches solo students at that level registered
+            # under its session; with no session it reaches nobody.
+            level_clauses.append({
                 "level": {"$in": ids},
                 "organization_id": {"$in": [None, ""]},
-            }
-            if a.get("session_filter"):
-                clause["session"] = a["session_filter"]
-            level_clauses.append(clause)
+                "session": a["session_filter"],
+            })
 
     if group_ids:
         oids = [ObjectId(g) for g in group_ids if ObjectId.is_valid(g)]
