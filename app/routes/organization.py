@@ -21,7 +21,8 @@ from app.services.results_visibility import results_visible
 from app.services.certificates import render_certificate_pdf
 from app.services.email_prefs import should_send, unsubscribe_url
 from app.services.quiz_schedule import (
-    org_students_by_quiz, org_students_for_quiz, parse_utc, utc_iso,
+    local_window_time, org_students_by_quiz, org_students_for_quiz, parse_utc,
+    utc_iso, valid_timezone,
 )
 
 # PDF / Excel imports (already used in student.py)
@@ -598,9 +599,11 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
     if not opens:
         raise HTTPException(status_code=400, detail="Invalid start time")
 
-    # The start time must fall inside the admin's window for the quiz.
-    q_open = parse_utc(quiz.get("access_opens"))
-    q_close = parse_utc(quiz.get("access_closes"))
+    # The start time must fall inside the admin's window for the quiz, read
+    # on the organization's own clock (windows are local times worldwide).
+    tz_name = valid_timezone(payload.timezone)
+    q_open = local_window_time(quiz.get("access_opens"), tz_name)
+    q_close = local_window_time(quiz.get("access_closes"), tz_name)
     if q_open and opens < q_open:
         raise HTTPException(status_code=400, detail="Your start time can't be before the quiz opens.")
     if q_close and opens >= q_close:
@@ -610,7 +613,8 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
         "organization_id": org_id,
         "quiz_id": payload.quiz_id,
         "opens_at": utc_iso(opens),
-        "closes_at": None,
+        "closes_at": utc_iso(q_close),
+        "timezone": tz_name,
         "updated_at": datetime.utcnow(),
     }
     await db.org_quiz_schedules.update_one(

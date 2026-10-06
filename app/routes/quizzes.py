@@ -26,6 +26,7 @@ from app.services.quiz_schedule import (
     student_window,
     overlay_student_window,
     org_assignment_access,
+    # latest_close,  # only used by the switched-off /past route
     parse_utc,
     ensure_account_can_take_quizzes,
 )
@@ -181,54 +182,59 @@ async def get_quizzes(
 
     return {"items": quizzes, "total": total, "skip": skip, "limit": limit}
 
-# Answers of a closed quiz are published for practice — but only once no one
-# can still submit it (see SUBMIT_GRACE), plus a margin.
-_PAST_QUIZ_DELAY = timedelta(minutes=10)
-
-
-def _practice_view(quiz: dict) -> dict:
-    """What the public Practice page needs, and nothing else — the answer is
-    given as the option's text, which is what the page compares against."""
-    questions = []
-    for q in quiz.get("questions") or []:
-        options = q.get("options") or []
-        idx = str(q.get("correct_answer", ""))
-        answer = options[int(idx)] if idx.isdigit() and int(idx) < len(options) else None
-        questions.append({
-            "id": q.get("id"),
-            "text": q.get("text"),
-            "options": options,
-            "correct_answer": answer,
-            "image_url": q.get("image_url"),
-            "marks": q.get("marks", 1),
-        })
-    return {
-        "_id": str(quiz["_id"]),
-        "title": quiz.get("title"),
-        "description": quiz.get("description"),
-        "year_group": quiz.get("year_group"),
-        "level": quiz.get("level"),
-        "questions": questions,
-    }
-
-
-# get past quizzes (already closed) — public, for the Practice page
-@router.get("/past")
-async def get_past_quizzes():
-    now = datetime.utcnow()
-    quizzes = []
-    # Rough string pre-filter, then an exact check on the parsed close time.
-    cursor = db.quizzes.find(
-        {"access_closes": {"$nin": [None, ""], "$lt": now.isoformat()}},
-        {"title": 1, "description": 1, "year_group": 1, "level": 1,
-         "questions": 1, "access_closes": 1},
-    ).sort("_id", -1).limit(50)
-    async for quiz in cursor:
-        closes = parse_utc(quiz.get("access_closes"))
-        if not closes or now < closes + _PAST_QUIZ_DELAY:
-            continue
-        quizzes.append(_practice_view(quiz))
-    return quizzes
+# ── Practice page: switched off ──────────────────────────────────────────
+# Quest X is a worldwide competition, not a practice platform, so closed
+# quizzes and their answers are no longer published. GET /quizzes/past is
+# kept below, commented out, to restore along with app/practices/page.tsx.
+# # Answers of a closed quiz are published for practice — but only once no one
+# # can still submit it (see SUBMIT_GRACE), plus a margin.
+# _PAST_QUIZ_DELAY = timedelta(minutes=10)
+#
+#
+# def _practice_view(quiz: dict) -> dict:
+#     """What the public Practice page needs, and nothing else — the answer is
+#     given as the option's text, which is what the page compares against."""
+#     questions = []
+#     for q in quiz.get("questions") or []:
+#         options = q.get("options") or []
+#         idx = str(q.get("correct_answer", ""))
+#         answer = options[int(idx)] if idx.isdigit() and int(idx) < len(options) else None
+#         questions.append({
+#             "id": q.get("id"),
+#             "text": q.get("text"),
+#             "options": options,
+#             "correct_answer": answer,
+#             "image_url": q.get("image_url"),
+#             "marks": q.get("marks", 1),
+#         })
+#     return {
+#         "_id": str(quiz["_id"]),
+#         "title": quiz.get("title"),
+#         "description": quiz.get("description"),
+#         "year_group": quiz.get("year_group"),
+#         "level": quiz.get("level"),
+#         "questions": questions,
+#     }
+#
+#
+# # get past quizzes (already closed) — public, for the Practice page
+# @router.get("/past")
+# async def get_past_quizzes():
+#     now = datetime.utcnow()
+#     quizzes = []
+#     # Rough string pre-filter, then an exact check on the parsed close time.
+#     cursor = db.quizzes.find(
+#         {"access_closes": {"$nin": [None, ""], "$lt": now.isoformat()}},
+#         {"title": 1, "description": 1, "year_group": 1, "level": 1,
+#          "questions": 1, "access_closes": 1},
+#     ).sort("_id", -1).limit(50)
+#     async for quiz in cursor:
+#         # Windows are local times, so wait until the last timezone has closed.
+#         closes = latest_close(quiz.get("access_closes"))
+#         if not closes or now < closes + _PAST_QUIZ_DELAY:
+#             continue
+#         quizzes.append(_practice_view(quiz))
+#     return quizzes
 
 # get single quiz (with access control checks)
 @router.get("/{quiz_id}")

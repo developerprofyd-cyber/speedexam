@@ -227,6 +227,10 @@ class StudentQuizScheduleCreate(BaseModel):
     """A solo student booking their own start time for an assigned quiz."""
     quiz_id: str
     scheduled_start: DateTimeType
+    # The student's device timezone ("America/New_York"), sent automatically.
+    # Quiz windows are local times everywhere, so this is the clock the
+    # window is read on.
+    timezone: Optional[str] = None
 
 
 class SignupStart(BaseModel):

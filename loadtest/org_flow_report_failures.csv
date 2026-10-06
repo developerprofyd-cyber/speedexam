@@ -1,0 +1,8 @@
+Method,Name,Error,Occurrences,First Seen,Last Seen
+POST,01 student login,"CatchResponseError('HTTP 504: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=""no-js ie6 oldie"" lang=""en-US""> <![endif]-->\n<!--[if IE 7]>    <html class=""no-js ie7 oldie"" lang=""en-US')",46,2026-10-05T16:53:41Z,2026-10-05T16:54:00Z
+PATCH,04 autosave answer,HTTPError('502 Server Error: Bad Gateway for url: 04 autosave answer'),1,2026-10-05T16:57:57Z,2026-10-05T16:57:57Z
+POST,00 signup (org roster add),"CatchResponseError('HTTP 504: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=""no-js ie6 oldie"" lang=""en-US""> <![endif]-->\n<!--[if IE 7]>    <html class=""no-js ie7 oldie"" lang=""en-US')",3,2026-10-05T16:53:42Z,2026-10-05T16:53:42Z
+GET,02 get quiz,HTTPError('522 Server Error: <none> for url: 02 get quiz'),84,2026-10-05T16:57:39Z,2026-10-05T16:57:40Z
+POST,00 signup (org roster add),"CatchResponseError('HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=""no-js ie6 oldie"" lang=""en-US""> <![endif]-->\n<!--[if IE 7]>    <html class=""no-js ie7 oldie"" lang=""en-US')",90,2026-10-05T16:52:41Z,2026-10-05T16:52:46Z
+POST,01 student login,"CatchResponseError('HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=""no-js ie6 oldie"" lang=""en-US""> <![endif]-->\n<!--[if IE 7]>    <html class=""no-js ie7 oldie"" lang=""en-US')",4,2026-10-05T16:52:45Z,2026-10-05T16:52:46Z
+POST,00b org grant licence,"CatchResponseError('HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=""no-js ie6 oldie"" lang=""en-US""> <![endif]-->\n<!--[if IE 7]>    <html class=""no-js ie7 oldie"" lang=""en-US')",5,2026-10-05T16:52:45Z,2026-10-05T16:52:45Z

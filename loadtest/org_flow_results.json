@@ -1,0 +1,262 @@
+{
+  "host": "https://api.questxquiz.com",
+  "org_id": "6ac3d5bb1cbd0aadb0d95b63",
+  "quiz_id": "6ac3d5bb1cbd0aadb0d95b64",
+  "questions": 25,
+  "target_students": 500,
+  "funnel": {
+    "signup_ok": 407,
+    "licence_ok": 402,
+    "login_ok": 352,
+    "start_ok": 352,
+    "submit_ok": 352
+  },
+  "submit_window_s": 32.2,
+  "ranking_entries": 352,
+  "top5": [
+    {
+      "rank": null,
+      "student_name": "Load Tester qartcm",
+      "score": 25,
+      "percentage": 100.0
+    },
+    {
+      "rank": null,
+      "student_name": "Load Tester crqmpt",
+      "score": 25,
+      "percentage": 100.0
+    },
+    {
+      "rank": null,
+      "student_name": "Load Tester dnoqyj",
+      "score": 25,
+      "percentage": 100.0
+    },
+    {
+      "rank": null,
+      "student_name": "Load Tester ujlwsu",
+      "score": 24,
+      "percentage": 96.0
+    },
+    {
+      "rank": null,
+      "student_name": "Load Tester fuadzp",
+      "score": 24,
+      "percentage": 96.0
+    }
+  ],
+  "score_min_max": [
+    5,
+    25
+  ],
+  "total": {
+    "requests": 12577,
+    "failures": 233,
+    "failure_pct": 1.85,
+    "p50_ms": 290,
+    "p95_ms": 24000,
+    "p99_ms": 59000,
+    "rps": 31.2
+  },
+  "endpoints": [
+    {
+      "name": "00 signup (org roster add)",
+      "requests": 500,
+      "failures": 93,
+      "p50_ms": 23000,
+      "p95_ms": 61000,
+      "p99_ms": 71000,
+      "max_ms": 73193,
+      "rps": 1.2
+    },
+    {
+      "name": "00b org grant licence",
+      "requests": 407,
+      "failures": 5,
+      "p50_ms": 350,
+      "p95_ms": 8100,
+      "p99_ms": 20000,
+      "max_ms": 19787,
+      "rps": 1.0
+    },
+    {
+      "name": "01 student login",
+      "requests": 402,
+      "failures": 50,
+      "p50_ms": 51000,
+      "p95_ms": 60000,
+      "p99_ms": 66000,
+      "max_ms": 72010,
+      "rps": 1.0
+    },
+    {
+      "name": "02 get quiz",
+      "requests": 352,
+      "failures": 84,
+      "p50_ms": 8200,
+      "p95_ms": 20000,
+      "p99_ms": 20000,
+      "max_ms": 20178,
+      "rps": 0.9
+    },
+    {
+      "name": "02b question image (CDN)",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 1100,
+      "p95_ms": 2500,
+      "p99_ms": 3000,
+      "max_ms": 3002,
+      "rps": 0.9
+    },
+    {
+      "name": "03 start attempt",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 440,
+      "p95_ms": 1200,
+      "p99_ms": 1300,
+      "max_ms": 1332,
+      "rps": 0.9
+    },
+    {
+      "name": "04 autosave answer",
+      "requests": 8800,
+      "failures": 1,
+      "p50_ms": 270,
+      "p95_ms": 1300,
+      "p99_ms": 5500,
+      "max_ms": 5858,
+      "rps": 21.8
+    },
+    {
+      "name": "05 submit",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 250,
+      "p95_ms": 640,
+      "p99_ms": 1100,
+      "max_ms": 1494,
+      "rps": 0.9
+    },
+    {
+      "name": "06 leaderboard global",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 230,
+      "p95_ms": 420,
+      "p99_ms": 750,
+      "max_ms": 1084,
+      "rps": 0.9
+    },
+    {
+      "name": "06b leaderboard school",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 230,
+      "p95_ms": 390,
+      "p99_ms": 540,
+      "max_ms": 790,
+      "rps": 0.9
+    },
+    {
+      "name": "07 student dashboard",
+      "requests": 352,
+      "failures": 0,
+      "p50_ms": 240,
+      "p95_ms": 450,
+      "p99_ms": 670,
+      "max_ms": 816,
+      "rps": 0.9
+    },
+    {
+      "name": "A org login",
+      "requests": 1,
+      "failures": 0,
+      "p50_ms": 1300,
+      "p95_ms": 1300,
+      "p99_ms": 1300,
+      "max_ms": 1299,
+      "rps": 0.0
+    },
+    {
+      "name": "B org schedule quiz",
+      "requests": 1,
+      "failures": 0,
+      "p50_ms": 360,
+      "p95_ms": 360,
+      "p99_ms": 360,
+      "max_ms": 361,
+      "rps": 0.0
+    },
+    {
+      "name": "C org rankings",
+      "requests": 1,
+      "failures": 0,
+      "p50_ms": 470,
+      "p95_ms": 470,
+      "p99_ms": 470,
+      "max_ms": 467,
+      "rps": 0.0
+    },
+    {
+      "name": "D org results",
+      "requests": 1,
+      "failures": 0,
+      "p50_ms": 500,
+      "p95_ms": 500,
+      "p99_ms": 500,
+      "max_ms": 504,
+      "rps": 0.0
+    }
+  ],
+  "errors": [
+    {
+      "name": "00 signup (org roster add)",
+      "error": "HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US",
+      "count": 90
+    },
+    {
+      "name": "01 student login",
+      "error": "HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US",
+      "count": 4
+    },
+    {
+      "name": "00b org grant licence",
+      "error": "HTTP 522: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US",
+      "count": 5
+    },
+    {
+      "name": "01 student login",
+      "error": "HTTP 504: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US",
+      "count": 46
+    },
+    {
+      "name": "00 signup (org roster add)",
+      "error": "HTTP 504: <!DOCTYPE html>\n<!--[if lt IE 7]> <html class=\"no-js ie6 oldie\" lang=\"en-US\"> <![endif]-->\n<!--[if IE 7]>    <html class=\"no-js ie7 oldie\" lang=\"en-US",
+      "count": 3
+    },
+    {
+      "name": "02 get quiz",
+      "error": "522 Server Error: <none> for url: 02 get quiz",
+      "count": 84
+    },
+    {
+      "name": "04 autosave answer",
+      "error": "502 Server Error: Bad Gateway for url: 04 autosave answer",
+      "count": 1
+    }
+  ],
+  "cleanup": {
+    "quiz_attempts": 352,
+    "submissions": 352,
+    "rankings": 1408,
+    "student_quiz_schedules": 0,
+    "notifications": 0,
+    "org_quiz_schedules": 1,
+    "quiz_assignments": 1,
+    "users": 410,
+    "quizzes": 1,
+    "organizations": 1
+  }
+}

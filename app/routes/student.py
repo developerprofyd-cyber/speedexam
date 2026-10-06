@@ -28,7 +28,9 @@ from app.core.schooling import (
 )
 from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
-from app.services.quiz_schedule import parse_utc, utc_iso
+from app.services.quiz_schedule import (
+    local_window_time, parse_utc, utc_iso, valid_timezone,
+)
 from app.services.invoices import issue_invoice_and_notify
 from fastapi import Depends
 from reportlab.lib import colors
@@ -1373,18 +1375,23 @@ async def set_student_schedule(
     if await db.submissions.find_one({"student_id": student_id, "quiz_id": payload.quiz_id}):
         raise HTTPException(status_code=409, detail="You've already taken this quiz.")
 
+    tz_name = valid_timezone(payload.timezone)
+    if payload.timezone and not tz_name:
+        raise HTTPException(status_code=400, detail="Unknown timezone.")
+
     start = parse_utc(payload.scheduled_start)
     now = datetime.utcnow()
     if start <= now + timedelta(minutes=1):
         raise HTTPException(status_code=400, detail="Pick a start time in the future.")
 
-    own_open = parse_utc(quiz.get("access_opens"))
+    # The quiz's window, on the student's own clock.
+    own_open = local_window_time(quiz.get("access_opens"), tz_name)
     if own_open and start < own_open:
         raise HTTPException(
             status_code=400,
-            detail=f"This quiz isn't open until {own_open.isoformat()}.",
+            detail="That's before this quiz opens. Pick a time inside the window shown.",
         )
-    own_close = parse_utc(quiz.get("access_closes"))
+    own_close = local_window_time(quiz.get("access_closes"), tz_name)
     if own_close and start >= own_close:
         raise HTTPException(status_code=400, detail="That's after this quiz closes.")
 
@@ -1396,7 +1403,8 @@ async def set_student_schedule(
                 "student_id": student_id,
                 "quiz_id": payload.quiz_id,
                 "opens_at": start_iso,
-                "closes_at": None,
+                "closes_at": utc_iso(own_close),
+                "timezone": tz_name,
                 "updated_at": now,
             },
             "$setOnInsert": {"created_at": now},

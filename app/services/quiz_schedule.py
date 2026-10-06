@@ -7,6 +7,7 @@ window replaces the quiz's own `access_opens` / `access_closes`.
 """
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 
@@ -37,6 +38,50 @@ def utc_iso(value) -> str | None:
     """Stored window value -> "YYYY-MM-DDTHH:MM:SSZ" (what the frontend parses)."""
     dt = parse_utc(value)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
+
+
+# ── Worldwide local-time windows ─────────────────────────────────────────────
+# Quiz windows are local times everywhere: an admin who sets "27 Oct, 12:00 AM"
+# means midnight on 27 Oct on *each student's own clock* — midnight in New York,
+# midnight in Sydney — not one instant converted around the world (that made a
+# US student see "26 Oct, 2:00 PM"). The admin enters times in ADMIN_TIMEZONE
+# and they're stored as UTC, so to find a student's window we read the stored
+# value back as an ADMIN_TIMEZONE wall time and re-read that same wall time in
+# the student's zone. Keep ADMIN_TIMEZONE in sync with lib/quizTime.ts.
+
+ADMIN_TIMEZONE = "Asia/Karachi"
+
+# The last clocks on Earth (UTC-12): a window there ends after everyone else's.
+_LATEST_ZONE = "Etc/GMT+12"
+
+
+def valid_timezone(tz_name: str | None) -> str | None:
+    """`tz_name` if it's a real IANA zone, else None."""
+    if not tz_name or not isinstance(tz_name, str):
+        return None
+    try:
+        ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return tz_name
+
+
+def local_window_time(value, tz_name: str | None) -> datetime | None:
+    """A stored admin window time, moved to the same wall-clock time in `tz_name`.
+
+    Naive UTC in, naive UTC out. With no valid zone the value is unchanged.
+    """
+    dt = parse_utc(value)
+    tz_name = valid_timezone(tz_name)
+    if not dt or not tz_name:
+        return dt
+    wall = dt.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(ADMIN_TIMEZONE)).replace(tzinfo=None)
+    return wall.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def latest_close(value) -> datetime | None:
+    """When a quiz's local-time window has closed for every timezone."""
+    return local_window_time(value, _LATEST_ZONE)
 
 
 async def org_scheduled_quiz_ids(organization_id: str | None) -> set:
@@ -219,11 +264,31 @@ async def org_students_for_quiz(quiz: dict, organization_id: str) -> list[dict]:
     return by_quiz[str(quiz["_id"])]
 
 
+def _schedule_window(s: dict) -> dict:
+    """A stored schedule -> {"access_opens", "access_closes"}.
+
+    `closes_at` is the admin's deadline on the scheduler's own clock; schedules
+    saved before that existed have none and keep the quiz's own close.
+    """
+    return {
+        "access_opens": utc_iso(s.get("opens_at")),
+        "access_closes": utc_iso(s.get("closes_at")),
+    }
+
+
+def _apply_window(quiz: dict, window: dict) -> dict:
+    q = {**quiz}
+    q["access_opens"] = window.get("access_opens")
+    if window.get("access_closes"):
+        q["access_closes"] = window["access_closes"]
+    return q
+
+
 async def org_windows_for_org(organization_id: str) -> dict[str, dict]:
-    """{ quiz_id: {"access_opens": ...} } for one org."""
+    """{ quiz_id: {"access_opens": ..., "access_closes": ...} } for one org."""
     out: dict[str, dict] = {}
     async for s in db.org_quiz_schedules.find({"organization_id": organization_id}):
-        out[s["quiz_id"]] = {"access_opens": utc_iso(s.get("opens_at"))}
+        out[s["quiz_id"]] = _schedule_window(s)
     return out
 
 
@@ -235,18 +300,18 @@ async def org_window(quiz_id, organization_id: str | None) -> dict | None:
     )
     if not s:
         return None
-    return {"access_opens": utc_iso(s.get("opens_at"))}
+    return _schedule_window(s)
 
 
 def overlay_window(quiz: dict, window: dict | None) -> dict:
     """Return a copy of `quiz` with the org's start time applied (no-op if None).
 
-    Schedules only set a start — the quiz still closes at the admin's deadline.
+    Schedules only set a start — the quiz still closes at the admin's deadline,
+    read on the organization's own clock.
     """
     if not window:
         return quiz
-    q = {**quiz}
-    q["access_opens"] = window.get("access_opens")
+    q = _apply_window(quiz, window)
     q["org_scheduled"] = True
     return q
 
@@ -258,10 +323,10 @@ def overlay_window(quiz: dict, window: dict | None) -> dict:
 
 
 async def student_windows_for_student(student_id: str) -> dict[str, dict]:
-    """{ quiz_id: {"access_opens": ...} } for one solo student."""
+    """{ quiz_id: {"access_opens": ..., "access_closes": ...} } for one solo student."""
     out: dict[str, dict] = {}
     async for s in db.student_quiz_schedules.find({"student_id": student_id}):
-        out[s["quiz_id"]] = {"access_opens": utc_iso(s.get("opens_at"))}
+        out[s["quiz_id"]] = _schedule_window(s)
     return out
 
 
@@ -273,15 +338,15 @@ async def student_window(quiz_id, student_id: str | None) -> dict | None:
     )
     if not s:
         return None
-    return {"access_opens": utc_iso(s.get("opens_at"))}
+    return _schedule_window(s)
 
 
 def overlay_student_window(quiz: dict, window: dict | None) -> dict:
-    """Return a copy of `quiz` with the solo student's chosen start applied."""
+    """Return a copy of `quiz` with the solo student's chosen start applied,
+    and the deadline moved to the student's own clock."""
     if not window:
         return quiz
-    q = {**quiz}
-    q["access_opens"] = window.get("access_opens")
+    q = _apply_window(quiz, window)
     q["student_scheduled"] = True
     return q
 
@@ -409,9 +474,7 @@ async def enforce_quiz_access(
             quiz, await org_window(quiz["_id"], student.get("organization_id"))
         )
     else:
-        effective = overlay_student_window(
-            quiz, {"access_opens": utc_iso(sched.get("opens_at"))}
-        )
+        effective = overlay_student_window(quiz, _schedule_window(sched))
 
     now = datetime.utcnow()
     opens_at = parse_utc(effective.get("access_opens"))
