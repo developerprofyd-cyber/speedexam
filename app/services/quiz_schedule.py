@@ -79,6 +79,31 @@ def local_window_time(value, tz_name: str | None) -> datetime | None:
     return wall.replace(tzinfo=ZoneInfo(tz_name)).astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def format_local(dt: datetime | None, tz_name: str | None) -> str:
+    """Naive UTC -> "Tue, 27 Oct 2026, 12:00 AM" on `tz_name`'s clock (UTC if none)."""
+    if not dt:
+        return ""
+    zone = ZoneInfo(valid_timezone(tz_name) or "UTC")
+    local = dt.replace(tzinfo=timezone.utc).astimezone(zone)
+    hour = local.hour % 12 or 12
+    return f"{local:%a}, {local.day} {local:%b %Y}, {hour}:{local:%M} {'AM' if local.hour < 12 else 'PM'}"
+
+
+def window_opens_message(opens: datetime, tz_name: str | None) -> str:
+    """Why a start time before the quiz opens was refused — with the time to use."""
+    return (
+        f"This quiz opens at {format_local(opens, tz_name)} your time. "
+        "You can schedule it from then onwards."
+    )
+
+
+def window_closes_message(closes: datetime, tz_name: str | None) -> str:
+    return (
+        f"This quiz closes at {format_local(closes, tz_name)} your time. "
+        "Please pick a start time before then."
+    )
+
+
 def latest_close(value) -> datetime | None:
     """When a quiz's local-time window has closed for every timezone."""
     return local_window_time(value, _LATEST_ZONE)

@@ -30,6 +30,7 @@ from app.services.scoring import is_correct_answer
 from app.services.results_visibility import results_visible, redact_result
 from app.services.quiz_schedule import (
     local_window_time, parse_utc, utc_iso, valid_timezone,
+    window_closes_message, window_opens_message,
 )
 from app.services.invoices import issue_invoice_and_notify
 from fastapi import Depends
@@ -1387,13 +1388,10 @@ async def set_student_schedule(
     # The quiz's window, on the student's own clock.
     own_open = local_window_time(quiz.get("access_opens"), tz_name)
     if own_open and start < own_open:
-        raise HTTPException(
-            status_code=400,
-            detail="That's before this quiz opens. Pick a time inside the window shown.",
-        )
+        raise HTTPException(status_code=400, detail=window_opens_message(own_open, tz_name))
     own_close = local_window_time(quiz.get("access_closes"), tz_name)
     if own_close and start >= own_close:
-        raise HTTPException(status_code=400, detail="That's after this quiz closes.")
+        raise HTTPException(status_code=400, detail=window_closes_message(own_close, tz_name))
 
     start_iso = utc_iso(start)
     await db.student_quiz_schedules.update_one(

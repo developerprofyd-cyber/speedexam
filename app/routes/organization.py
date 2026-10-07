@@ -22,7 +22,7 @@ from app.services.certificates import render_certificate_pdf
 from app.services.email_prefs import should_send, unsubscribe_url
 from app.services.quiz_schedule import (
     local_window_time, org_students_by_quiz, org_students_for_quiz, parse_utc,
-    utc_iso, valid_timezone,
+    utc_iso, valid_timezone, window_closes_message, window_opens_message,
 )
 
 # PDF / Excel imports (already used in student.py)
@@ -605,9 +605,9 @@ async def org_set_quiz_schedule(payload: OrgQuizSchedule, org: dict = Depends(ge
     q_open = local_window_time(quiz.get("access_opens"), tz_name)
     q_close = local_window_time(quiz.get("access_closes"), tz_name)
     if q_open and opens < q_open:
-        raise HTTPException(status_code=400, detail="Your start time can't be before the quiz opens.")
+        raise HTTPException(status_code=400, detail=window_opens_message(q_open, tz_name))
     if q_close and opens >= q_close:
-        raise HTTPException(status_code=400, detail="Your start time must be before the quiz closes.")
+        raise HTTPException(status_code=400, detail=window_closes_message(q_close, tz_name))
 
     doc = {
         "organization_id": org_id,
