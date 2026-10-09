@@ -21,6 +21,7 @@ from .services.ranking_scheduler import (
     start_ranking_sweep,
 )
 from .services.blog_scheduler import publish_due_posts, start_blog_scheduler, stop_blog_scheduler
+from .services.quiz_reminders import start_quiz_reminder_scheduler, stop_quiz_reminder_scheduler
 from .routes.auth import router as auth_router
 from .routes.quizzes import router as quiz_router
 from .routes.submissions import router as submission_router
@@ -272,6 +273,15 @@ async def _start_blog_scheduler() -> None:
         logger.exception("blog scheduler startup failed; continuing")
 
 
+@app.on_event("startup")
+async def _start_quiz_reminder_scheduler() -> None:
+    """Email students about an hour before their quiz starts."""
+    try:
+        start_quiz_reminder_scheduler()
+    except Exception:  # pragma: no cover
+        logger.exception("quiz reminder scheduler startup failed; continuing")
+
+
 @app.on_event("shutdown")
 async def _stop_schedulers() -> None:
     """Graceful shutdown for the background schedulers."""
@@ -283,6 +293,10 @@ async def _stop_schedulers() -> None:
         await stop_blog_scheduler()
     except Exception:  # pragma: no cover
         logger.exception("blog scheduler shutdown failed")
+    try:
+        await stop_quiz_reminder_scheduler()
+    except Exception:  # pragma: no cover
+        logger.exception("quiz reminder scheduler shutdown failed")
 
 
 # ── Health / Root ──────────────────────────────────────────────────────────────

@@ -319,6 +319,42 @@ def send_quiz_schedule_email(
     )
 
 
+def send_quiz_reminder_email(
+    to_email: str,
+    student_name: str,
+    quiz_title: str,
+    opens_at,
+    tz_name: str | None = None,
+    unsubscribe_url: str | None = None,
+):
+    """Sent to a student about an hour before their booked quiz start.
+
+    `opens_at` is a naive-UTC datetime.
+    """
+    login_url = f"{settings.FRONTEND_URL.rstrip('/')}/login"
+    inner = f"""
+        <p>Hi <strong>{html_escape(student_name or 'there')}</strong>,</p>
+        <p>Your quiz <strong>{html_escape(quiz_title)}</strong> starts in about an hour.</p>
+        <p><strong>Starts:</strong> {_fmt_in_zone(opens_at, tz_name)}</p>
+        <p>Find a quiet spot, check your internet connection, and sign in a few
+           minutes early so you're ready when it opens.</p>
+        <p style="margin:24px 0;">
+            <a href="{html_escape(login_url)}"
+               style="background:#7B2FBE;color:#ffffff;padding:12px 22px;border-radius:8px;
+                      text-decoration:none;font-weight:bold;display:inline-block;">Sign in to Quest X</a>
+        </p>
+        <p style="color:#888;font-size:12px;">Or open this link: {html_escape(login_url)}</p>
+    """
+    return send_email(
+        to_email,
+        f"Starting in 1 hour: {quiz_title}",
+        _shell("Your quiz starts soon", inner,
+               unsubscribe_url=unsubscribe_url,
+               why="You are receiving this because a quiz is booked for your Quest X account."),
+        unsubscribe_url=unsubscribe_url,
+    )
+
+
 def send_org_quiz_assigned_email(
     to_email: str,
     organization_name: str,

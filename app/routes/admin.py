@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.core.cache import cache_get_json, cache_set_json
 from app.core.security import get_current_admin
 from app.database.mongodb import db
+from app.services.quiz_progress import quiz_progress
 from app.services.quiz_schedule import utc_iso
 
 router = APIRouter(
@@ -309,6 +310,21 @@ async def admin_student_schedules(student_id: str):
         })
     schedules.sort(key=lambda x: str(x.get("opens_at") or ""))
     return schedules
+
+
+@router.get("/quiz-progress")
+async def admin_quiz_progress(quiz_id: str | None = Query(None)):
+    """Per-level counts of students who haven't scheduled, haven't started,
+    are taking, abandoned, or submitted a quiz (all non-draft quizzes when
+    `quiz_id` is omitted). Cached for a minute — it scans every assigned
+    student."""
+    key = f"admin:quiz-progress:{quiz_id or 'all'}"
+    cached = await cache_get_json(key)
+    if cached is not None:
+        return cached
+    result = await quiz_progress(quiz_id)
+    await cache_set_json(key, result, ttl=60)
+    return result
 
 
 @router.get("/recent-quizzes")

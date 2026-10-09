@@ -69,6 +69,15 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
      [("quiz_id", ASCENDING), ("student_id", ASCENDING), ("status", ASCENDING)],
      {"name": "quiz_id_1_student_id_1_status_1"}),
 
+    # Admin quiz-progress chart: every attempt for a quiz.
+    ("quiz_attempts", [("quiz_id", ASCENDING), ("status", ASCENDING)],
+     {"name": "quiz_id_1_status_1"}),
+
+    # ── quiz schedules ───────────────────────────────────────────────────────
+    # quiz_reminders: find({"opens_at": {"$gt": .., "$lte": ..}}) every minute.
+    ("org_quiz_schedules", [("opens_at", ASCENDING)], {"name": "opens_at_1"}),
+    ("student_quiz_schedules", [("opens_at", ASCENDING)], {"name": "opens_at_1"}),
+
     # ── rankings ─────────────────────────────────────────────────────────────
     # _get_scope_rankings: find({"quiz_id": .., "scope_type": .., "scope_value": ..})
     # .sort("position", 1)[.limit(n)] — includes position so the sort (and any
@@ -193,6 +202,15 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     # row once expires_at passes.
     ("signup_attempts", [("expires_at", ASCENDING)],
      {"name": "expires_at_ttl", "expireAfterSeconds": 0}),
+
+    # ── quiz_reminders ───────────────────────────────────────────────────────
+    # One "starts in 1 hour" email per student per booked start time; the
+    # claim is the insert, so this index is what prevents double sends.
+    ("quiz_reminders", [("quiz_id", ASCENDING), ("student_id", ASCENDING), ("opens_at", ASCENDING)],
+     {"name": "uniq_quiz_student_opens", "unique": True}),
+    # Claims are only needed until the quiz has started; keep 30 days.
+    ("quiz_reminders", [("created_at", ASCENDING)],
+     {"name": "created_at_ttl", "expireAfterSeconds": 30 * 24 * 3600}),
 ]
 
 
