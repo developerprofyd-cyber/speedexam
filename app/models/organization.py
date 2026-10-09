@@ -137,6 +137,8 @@ class OrganizationRegister(BaseModel):
     password: str
     # From another school's link (/register?oref=CODE). Unknown codes are ignored.
     referral_code: Optional[str] = Field(None, max_length=40)
+    # Optional SMS opt-in for the coordinator's number (unticked by default).
+    sms_consent: bool = False
 
     _validate_password = field_validator("password")(validate_new_password)
 

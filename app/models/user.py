@@ -105,6 +105,8 @@ class UserCreate(BaseModel):
     level: Optional[str] = None
     # Solo-only: the admin-managed registration intake (e.g. "October").
     session: Optional[str] = None
+    # Optional SMS opt-in checkbox on the sign-up form (unticked by default).
+    sms_consent: bool = False
 
     _validate_password = field_validator("password")(validate_new_password)
 

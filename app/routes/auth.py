@@ -26,6 +26,7 @@ from app.core.schooling import normalize_country, normalize_school_level, school
 from app.services.referrals import attach_on_signup as attach_referral_on_signup
 from app.services.promotions import attach_signup_coupon
 from app.services.org_referrals import attach_on_verify as attach_org_referral
+from app.services.sms_consent import consent_record as sms_consent_record
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +466,8 @@ async def complete_student_registration(payload: SignupComplete):
         "phone_number": user.phone_number,
         "date": user.date.isoformat() if user.date else None,
         "time": user.time.isoformat() if user.time else None,
+        # SMS opt-in: choice, timestamp and disclosure version they saw.
+        "sms_consent": sms_consent_record(user.sms_consent, user.phone_number, "student_signup"),
 
         "organization_id": None,
         "organization_name": None,
@@ -931,6 +934,8 @@ async def organization_register(org: OrganizationRegister):
         "state": org.state,
         "address": org.address,
         "password": await asyncio.to_thread(hash_password, org.password),
+        # SMS opt-in for the coordinator's number.
+        "sms_consent": sms_consent_record(org.sms_consent, org.coordinator_phone, "organization_signup"),
     }
     # Another school's link — linked up once this address is verified.
     if org.referral_code and org.referral_code.strip():
