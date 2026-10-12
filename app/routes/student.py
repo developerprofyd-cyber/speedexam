@@ -575,8 +575,8 @@ async def set_student_payment(
         raise HTTPException(
             status_code=400,
             detail=(
-                "A payment receipt is required to grant access. "
-                "Upload one via POST /students/{student_id}/payment/receipt."
+                "Grant access by recording the payment "
+                "via POST /students/{student_id}/payment/receipt."
             ),
         )
 
@@ -598,14 +598,14 @@ async def set_student_payment(
 @router.post("/{student_id}/payment/receipt")
 async def submit_payment_receipt(
     student_id: str,
-    file: UploadFile = File(..., description="Photo or PDF of the payment receipt / transfer slip"),
+    file: Optional[UploadFile] = File(None, description="Optional photo or PDF of the payment receipt / transfer slip"),
     note: Optional[str] = Form(None, description="e.g. bank reference, cash collected by, etc."),
     amount: Optional[float] = Form(None, description="Amount paid, if known"),
     admin: dict = Depends(get_current_admin),
 ):
     """
-    Admin uploads proof of an offline payment (bank transfer slip, cash
-    receipt, etc.) for a SOLO student and, once it's stored, grants them
+    Admin records an offline payment for a SOLO student — optionally with a
+    proof upload (bank transfer slip, cash receipt, etc.) — and grants them
     Quest X access in the same step. This is the only way to grant manual
     access now — it keeps an auditable record of what was actually paid,
     instead of a bare status flip.
@@ -619,21 +619,22 @@ async def submit_payment_receipt(
             detail="This student belongs to an organization — manage their access from the school's licences.",
         )
 
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Receipt filename is required")
+    # The receipt screenshot is optional — an admin can mark a student paid
+    # with just the amount (and a note). When a file is sent, validate it.
+    receipt_url = None
+    if file is not None and file.filename:
+        content_type = file.content_type or ""
+        if not (content_type.startswith("image/") or content_type == "application/pdf"):
+            raise HTTPException(status_code=400, detail="Receipt must be an image or a PDF")
 
-    content_type = file.content_type or ""
-    if not (content_type.startswith("image/") or content_type == "application/pdf"):
-        raise HTTPException(status_code=400, detail="Receipt must be an image or a PDF")
+        file_bytes = await file.read()
+        if not file_bytes:
+            raise HTTPException(status_code=400, detail="Receipt file is empty")
 
-    file_bytes = await file.read()
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Receipt file is empty")
-
-    try:
-        receipt_url = upload_file_to_storage(file_bytes, file.filename, content_type, folder="receipts")
-    except RuntimeError as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        try:
+            receipt_url = upload_file_to_storage(file_bytes, file.filename, content_type, folder="receipts")
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     now = datetime.utcnow()
     admin_identity = admin.get("email") or admin.get("id")
