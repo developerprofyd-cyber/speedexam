@@ -463,6 +463,7 @@ async def delete_student(student_id: str, admin: dict = Depends(get_current_admi
 
     await db.users.delete_one({"student_id": student_id, "role": "student"})
     await db.quiz_attempts.delete_many({"student_id": student_id})
+    await db.student_credentials.delete_many({"student_id": student_id})
     await db.groups.update_many({}, {"$pull": {"student_ids": student_id}})
     await db.quiz_assignments.update_many(
         {"target_type": "individual"},

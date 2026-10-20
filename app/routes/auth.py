@@ -64,6 +64,7 @@ from app.services.student_accounts import (
     build_credentials_xlsx, generate_password, generate_username, send_otp,
     student_public,
 )
+from app.services.student_credentials import mark_changed_by_student, save_credentials
 
 router = APIRouter(
     prefix="/auth",
@@ -712,6 +713,7 @@ async def register_organization_students_csv(
             )
             raw_password = generate_password()
             credentials.append({
+                "student_id": student_id,
                 "name": student.full_name,
                 "year_group": year_group,
                 "username": username,
@@ -781,10 +783,11 @@ async def register_organization_students_csv(
         except Exception as exc:  # pragma: no cover
             logger.warning("Welcome email to %s failed: %s", doc.get("email"), exc)
 
-    # The generated credentials go back once, as a spreadsheet to download —
-    # passwords are hashed on the way in and can't be shown again later.
+    # The generated credentials go back as a spreadsheet to download, and are
+    # saved so the school's Students table keeps showing them.
     credentials_xlsx = None
     if credentials and inserted_ids:
+        await save_credentials(str(organization_doc["_id"]), credentials)
         credentials_xlsx = base64.b64encode(
             build_credentials_xlsx(credentials, organization_doc.get("name"))
         ).decode("ascii")
@@ -1097,6 +1100,9 @@ async def _finish_reset(email: str, otp: str, new_password: str, scope: str) -> 
             "$unset": clear_fields("reset_otp"),
         },
     )
+    if account.get("role") == "student" and account.get("student_id"):
+        # The school's saved copy of this student's login is now out of date.
+        await mark_changed_by_student(account["student_id"])
     return {"message": "Password reset successfully. You can now login with your new password."}
 
 

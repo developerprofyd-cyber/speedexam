@@ -32,12 +32,23 @@ async def admin_stats():
     week_ago = datetime.utcnow() - timedelta(days=7)
 
     # ── Students ────────────────────────────────────────────────────────────
-    total_students = await db.users.count_documents({"role": "student"})
-    active_students = await db.users.count_documents({
-        "role": "student", "status": "active",
-    })
-    students_this_week = await db.users.count_documents({
+    # Counted the same way as the Solo Students and Organizations pages, so the
+    # tile matches their totals: solo students, plus students of organizations
+    # that still exist. A student left pointing at a deleted organization is
+    # on neither page and isn't counted.
+    org_ids = [str(o["_id"]) async for o in db.organizations.find({}, {"_id": 1})]
+    students_query = {
         "role": "student",
+        "status": {"$ne": "deleted"},
+        "$or": [
+            {"student_type": "solo"},
+            {"student_type": "organization", "organization_id": {"$in": org_ids}},
+        ],
+    }
+    total_students = await db.users.count_documents(students_query)
+    active_students = await db.users.count_documents({**students_query, "status": "active"})
+    students_this_week = await db.users.count_documents({
+        **students_query,
         "created_at": {"$gte": week_ago},
     })
 
@@ -72,7 +83,7 @@ async def admin_stats():
         total_submissions = 0
 
     year_groups = sorted(
-        yg for yg in await db.users.distinct("year_group", {"role": "student"}) if yg
+        yg for yg in await db.users.distinct("year_group", students_query) if yg
     )
 
     result = {
@@ -243,6 +254,7 @@ async def delete_organization(org_id: str):
     if student_ids:
         await db.users.delete_many({"organization_id": org_id, "role": "student"})
         await db.quiz_attempts.delete_many({"student_id": {"$in": student_ids}})
+        await db.student_credentials.delete_many({"organization_id": org_id})
         await db.groups.update_many({}, {"$pull": {"student_ids": {"$in": student_ids}}})
         await db.quiz_assignments.update_many(
             {"target_type": "individual"},

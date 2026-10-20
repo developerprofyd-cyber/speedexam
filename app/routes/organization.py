@@ -17,6 +17,9 @@ from app.services.scoring import is_correct_answer
 from app.services.student_accounts import (
     create_pending_student, generate_password, generate_username, official_name,
 )
+from app.services.student_credentials import (
+    delete_credentials, logins_by_student, save_credentials, set_password,
+)
 from app.services.results_visibility import results_visible
 from app.services.certificates import render_certificate_pdf
 from app.services.email_prefs import should_send, unsubscribe_url
@@ -232,11 +235,16 @@ async def org_students(
     if status:
         query["status"] = status
 
+    # Generated passwords of students with no email, so the school can
+    # look a login up again after it was first shown.
+    logins = await logins_by_student(org_id)
+
     students = []
     async for student in db.users.find(query):
         student = strip_sensitive(_serialize(student))
         # Show the name captured at registration, not a portal display-name edit.
         student["name"] = official_name(student)
+        student["login_password"] = logins.get(student["student_id"])
         # Normalise the licence flag so the client always gets a boolean
         # (grandfathered students have no field and count as licensed).
         student["licensed"] = student.get("licensed", True) is not False
@@ -254,8 +262,8 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
     welcome email.
 
     With no email address, the student gets a generated username and password
-    instead, returned once in the response for the school to pass on. Nothing
-    is emailed to them.
+    instead, returned in the response for the school to pass on and shown
+    again in the Students table. Nothing is emailed to them.
     """
     org_id = _org_id_from_token(org)
     first_name = payload.first_name.strip()
@@ -304,18 +312,23 @@ async def org_add_student(payload: OrgStudentCreate, org: dict = Depends(get_cur
             )
         except Exception as exc:  # pragma: no cover
             print(f"[EMAIL ERROR] welcome {email}: {exc}")
+    else:
+        await save_credentials(org_id, [{
+            "student_id": doc["student_id"], "username": username, "password": password,
+        }])
 
     seats = await _seat_status(org_id)
     return {
         "message": (
             "Student added. Assign them a licence from the roster to activate quiz access."
             if email else
-            "Student added. Give them the username and password below — they can't be shown again."
+            "Student added. Give them the username and password below — they also "
+            "stay visible in the Students table."
         ),
         "student_id": doc["student_id"],
         "email": doc["email"],
         "username": doc.get("username"),
-        # Only for a student with no email: shown once, never stored in clear.
+        # Only for a student with no email; also shown in the Students table.
         "password": None if email else password,
         "name": doc["name"],
         "year_group": doc["year_group"],
@@ -451,6 +464,8 @@ async def org_update_student(
 
     update["updated_at"] = datetime.utcnow()
     await db.users.update_one({"student_id": student_id, "organization_id": org_id}, {"$set": update})
+    if data.get("password"):
+        await set_password(org_id, student, data["password"])
 
     fresh = await db.users.find_one({"student_id": student_id})
     fresh = strip_sensitive(_serialize(fresh))
@@ -480,6 +495,7 @@ async def org_delete_student(student_id: str, org: dict = Depends(get_current_or
     await db.users.delete_one({"student_id": student_id, "organization_id": org_id})
     # Clean up traces that only make sense while the student exists
     await db.quiz_attempts.delete_many({"student_id": student_id})
+    await delete_credentials([student_id])
     await db.groups.update_many({}, {"$pull": {"student_ids": student_id}})
     await db.quiz_assignments.update_many(
         {"target_type": "individual"},

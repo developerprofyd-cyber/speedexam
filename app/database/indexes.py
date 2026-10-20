@@ -197,6 +197,13 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     ("org_referrals", [("referred_org_id", ASCENDING)],
      {"name": "uniq_referred_org_id", "unique": True}),
 
+    # ── student_credentials ──────────────────────────────────────────────────
+    # One saved login per student; listed per organization.
+    ("student_credentials", [("student_id", ASCENDING)],
+     {"name": "uniq_student_id", "unique": True}),
+    ("student_credentials", [("organization_id", ASCENDING), ("created_at", ASCENDING)],
+     {"name": "organization_id_1_created_at_1"}),
+
     # ── signup_attempts ──────────────────────────────────────────────────────
     # Guess counters / resend cooldowns for signup codes; Mongo deletes each
     # row once expires_at passes.

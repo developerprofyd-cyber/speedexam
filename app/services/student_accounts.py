@@ -186,8 +186,8 @@ async def create_pending_student(
 def build_credentials_xlsx(rows: list[dict], organization_name: str | None = None) -> bytes:
     """The sign-in sheet handed to a school for its email-less students.
 
-    Passwords are stored hashed, so this file is the only copy — the school
-    has to keep it (or set a new password from the roster later).
+    The same logins stay visible in the school's Students table (see
+    student_credentials).
     """
     from openpyxl import Workbook
     from openpyxl.styles import Font
@@ -216,7 +216,7 @@ def build_credentials_xlsx(rows: list[dict], organization_name: str | None = Non
     note.value = (
         f"{organization_name or 'Your organization'}: these students sign in at the "
         "student login with the username above instead of an email address. "
-        "Keep this file safe — the passwords cannot be recovered afterwards."
+        "Keep this file safe. The logins also stay visible in your Students table."
     )
     note.font = Font(italic=True)
 
