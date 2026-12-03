@@ -1,6 +1,6 @@
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 from pydantic.functional_validators import BeforeValidator
-from typing import Annotated, List, Optional, Any
+from typing import Annotated, List, Literal, Optional, Any
 
 
 def coerce_to_str(v: Any) -> Optional[str]:
@@ -47,6 +47,7 @@ class StartAttempt(BaseModel):
     quiz_id: str
     student_id: str
     student_user_id: Optional[str] = None
+    public_token: Optional[str] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -55,6 +56,19 @@ class StartAttempt(BaseModel):
             data = data.copy()
             data["student_id"] = data.get("student_user_id")
         return data
+
+
+class ActivityEvent(BaseModel):
+    event: Literal["left", "returned"]
+
+
+class ChatMessage(BaseModel):
+    text: str
+
+
+class FeedbackIn(BaseModel):
+    rating: int = Field(ge=1, le=5)
+    comment: Optional[str] = Field(default=None, max_length=2000)
 
 
 class ProgressUpdate(BaseModel):

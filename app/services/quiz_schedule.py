@@ -156,23 +156,23 @@ async def org_assignment_access(quiz: dict, student: dict) -> str:
     org_match = False
     async for a in db.quiz_assignments.find({"quiz_id": quiz_id}):
         t = a.get("target_type")
-        ids = a.get("target_ids", []) or []
+        ids = {str(value) for value in (a.get("target_ids", []) or [])}
         if t == "everyone":
             return "granted"
-        if t == "individual" and (student_id in ids or user_id in ids):
+        if t == "individual" and ({str(student_id), str(user_id)} & ids):
             return "granted"
-        if t == "year_group" and year_group in ids:
+        if t == "year_group" and str(year_group) in ids:
             return "granted"
-        if t == "level" and level and level in ids and not org_id:
+        if t == "level" and level and str(level) in ids and not org_id:
             # Needs the quiz's session too; no session → reaches nobody.
             sf = a.get("session_filter")
             if sf and sf == session_name:
                 return "granted"
-        if t == "session" and session_name and session_name in ids:
+        if t == "session" and session_name and str(session_name) in ids:
             return "granted"
         if t == "group" and group_ids.intersection(ids):
             return "granted"
-        if t == "organization" and org_id and org_id in ids:
+        if t == "organization" and org_id and str(org_id) in ids:
             q_level = quiz.get("level")
             if not q_level or level == q_level:
                 org_match = True
@@ -421,20 +421,30 @@ async def enforce_quiz_access(
     *,
     enforce_close: bool = True,
     close_grace: timedelta = timedelta(0),
+    public_link_access: bool = False,
+    allow_active_attempt: bool = False,
 ) -> None:
     """Raise 403 if `student` isn't currently allowed to take `quiz`.
 
-    - Organization students need a licence from their school, and the school
-      must have scheduled a start time for an org-assigned quiz.
-    - Solo students need their own active paid access and a booked start time.
-    - Either way the start time must have arrived, and (unless
-      `enforce_close=False`, for resuming/submitting an attempt already under
-      way) the quiz's own deadline must not have passed.
+    A validated public-link token replaces assignment and personal-booking
+    requirements, but not account, subscription, organization licence, or
+    exam-window checks. Otherwise, organization students need an assigned and
+    scheduled quiz, while solo students need active paid access and a booking.
     """
     ensure_account_can_take_quizzes(student)
+    # Once a valid attempt is in progress, assignment and scheduling changes
+    # must not interrupt or prevent it from being resumed/submitted.
+    if allow_active_attempt:
+        return
+    # "Available during fixed time slot each day" — only when starting or resuming, not when
+    # an attempt already under way is being finished.
+    if enforce_close:
+        from app.services.exam_access import ensure_in_daily_slot
+
+        ensure_in_daily_slot(quiz)
 
     access = await org_assignment_access(quiz, student)
-    if access == "denied":
+    if access == "denied" and not public_link_access:
         raise HTTPException(
             status_code=403,
             detail={
@@ -455,7 +465,7 @@ async def enforce_quiz_access(
                     ),
                 },
             )
-        if access == "org_unscheduled":
+        if access == "org_unscheduled" and not public_link_access:
             raise HTTPException(
                 status_code=403,
                 detail={
@@ -466,6 +476,10 @@ async def enforce_quiz_access(
                     ),
                 },
             )
+    elif student.get("admin_managed"):
+        # Added by an admin from the admin panel: the admin decides what they sit, so no
+        # payment and no self-booked start time. The exam's own window still applies.
+        pass
     else:
         if student.get("subscription_status") != "active":
             raise HTTPException(
@@ -478,26 +492,31 @@ async def enforce_quiz_access(
                     ),
                 },
             )
-        sched = await db.student_quiz_schedules.find_one({
-            "student_id": student.get("student_id"),
-            "quiz_id": str(quiz["_id"]),
-        })
-        if not sched:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "code": "not_scheduled",
-                    "message": (
-                        "You need to schedule this quiz before you can take it. "
-                        "Pick a start time from your dashboard."
-                    ),
-                },
-            )
+        if not public_link_access:
+            sched = await db.student_quiz_schedules.find_one({
+                "student_id": student.get("student_id"),
+                "quiz_id": str(quiz["_id"]),
+            })
+            if not sched:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "code": "not_scheduled",
+                        "message": (
+                            "You need to schedule this quiz before you can take it. "
+                            "Pick a start time from your dashboard."
+                        ),
+                    },
+                )
 
-    if student.get("organization_id"):
+    if public_link_access:
+        effective = quiz
+    elif student.get("organization_id"):
         effective = overlay_window(
             quiz, await org_window(quiz["_id"], student.get("organization_id"))
         )
+    elif student.get("admin_managed"):
+        effective = quiz
     else:
         effective = overlay_student_window(quiz, _schedule_window(sched))
 

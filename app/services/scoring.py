@@ -1,9 +1,30 @@
 from bson import ObjectId
 from app.database.mongodb import db
+import json
+
+from app.services.exam_builder import candidate_questions
+from app.services.question_bank import grade_answer
+
+
+def _rich_value(raw: str, qtype: str):
+    """The stored answer string as the shape `grade_answer` expects.
+
+    The player stores every answer in `selected_option` as a string: option
+    indexes as JSON ("[0,2]"), fill-in as a JSON list, matching as a JSON object,
+    a picture click as {"x":..,"y":..} and a number-line mark or typed answer as plain text.
+    """
+    if qtype in ("short_answer",) or (qtype == "click_mark" and not raw.startswith("{")):
+        return raw
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
 
 
 def is_correct_answer(answer: dict, question: dict) -> bool:
     """True when `answer` picks the question's correct option.
+
+    Types other than single-answer choice are graded by `grade_answer`.
 
     `correct_answer` is stored as the option's index ("0"-"3"). The quiz page
     submits the option's *text*; older clients submitted the index. The two
@@ -17,6 +38,10 @@ def is_correct_answer(answer: dict, question: dict) -> bool:
     if selected is None:
         return False
     selected = str(selected).strip()
+
+    qtype = question.get("question_type")
+    if qtype and qtype != "mcq":
+        return bool(grade_answer({**question, "type": qtype}, _rich_value(selected, qtype)))
 
     options = [str(o).strip() for o in (question.get("options") or [])]
     correct_index = str(question.get("correct_answer", "")).strip()
@@ -45,14 +70,42 @@ def _one_answer_per_question(answers: list) -> dict:
     return by_question
 
 
+def _was_answered(answer) -> bool:
+    if not answer:
+        return False
+    selected = answer.get("selected_option")
+    return selected is not None and str(selected).strip() not in ("", "[]", "{}", "null")
+
+
+def negative_for(question: dict, negative: dict | None) -> float:
+    """Marks taken off for a wrong answer to `question` under the exam's rule."""
+    mode = (negative or {}).get("mode", "none")
+    if mode == "percent":
+        return (question.get("marks", 1) or 0) * ((negative or {}).get("percent") or 0) / 100
+    if mode == "question_bank":
+        return question.get("negative_marks", 0) or 0
+    return 0
+
+
 async def calculate_score(
     quiz_id: str,
-    answers: list
+    answers: list,
+    student_id: str | None = None,
 ):
+    """Score an attempt.
+
+    A right answer earns the question's marks. A wrong answer loses the exam's
+    negative marks (none unless the exam sets them); an unanswered question
+    neither earns nor loses. The total never goes below zero.
+
+    `student_id` selects that candidate's own question set for exams that draw a
+    different random paper per candidate; without it every question counts.
+    """
     quiz = await db.quizzes.find_one(
         {"_id": ObjectId(quiz_id)}
     )
-    questions = (quiz or {}).get("questions") or []
+    questions = candidate_questions(quiz, student_id) if quiz else []
+    negative = (quiz or {}).get("negative_marking")
     by_question = _one_answer_per_question(answers)
 
     score = 0
@@ -61,9 +114,16 @@ async def calculate_score(
         marks = question.get("marks", 1) or 0
         total_marks += marks
         answer = by_question.get(question.get("id"))
-        if answer and is_correct_answer(answer, question):
+        if not _was_answered(answer):
+            continue
+        if is_correct_answer(answer, question):
             score += marks
+        else:
+            score -= negative_for(question, negative)
 
+    score = max(0, round(score, 2))
+    if score == int(score):
+        score = int(score)
     percentage = (score / total_marks) * 100 if total_marks else 0
 
     return {

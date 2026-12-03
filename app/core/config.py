@@ -24,7 +24,9 @@ class Settings(BaseSettings):
     # listed so browser→API calls work whichever host `next dev` is opened on.
     ALLOWED_ORIGINS: str = (
         "https://questxquiz.com,"
-        "http://localhost:3000,http://127.0.0.1:3000"
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:3001,http://127.0.0.1:3001,"   # candidate portal (candidate/)
+        "https://gsgvwzkj-3000.inc1.devtunnels.ms"        # Dev Tunnel for the admin frontend
     )
 
     # Maximum allowed request body size in megabytes (0 = disabled).
@@ -76,6 +78,9 @@ class Settings(BaseSettings):
     SPACES_SECRET_KEY: Optional[str] = None
 
     FRONTEND_URL: str = "http://localhost:3000"
+    # Where candidates sign in: the same address as the admin site, which serves /candidate/...
+    # Sign-in emails to candidates link here.
+    CANDIDATE_URL: str = "http://localhost:3000"
 
     # ── API docs auth (production only) ──────────────────────────────────────────
     # /docs, /redoc and /openapi.json are open in development. In production they

@@ -76,6 +76,29 @@ async def set_password(organization_id: str, student: dict, password: str) -> No
     )
 
 
+async def remember_password(student_id: str, username: str | None, password: str) -> None:
+    """Keep the password an admin set for a candidate, so "Send sign in details" can send the
+    real one. Same store and same rule as the generated school logins above: only the admin
+    candidates screens read it, and it is cleared the moment the candidate changes it themselves.
+    Rows made here have no organization_id, so a school's roster never lists them."""
+    now = datetime.utcnow()
+    await db.student_credentials.update_one(
+        {"student_id": student_id},
+        {
+            "$set": {"username": username, "password": password, "password_changed": False, "updated_at": now},
+            "$setOnInsert": {"organization_id": None, "created_at": now},
+        },
+        upsert=True,
+    )
+
+
+async def saved_password(student_id: str) -> str | None:
+    row = await db.student_credentials.find_one({"student_id": student_id}, {"password": 1, "password_changed": 1})
+    if not row or row.get("password_changed"):
+        return None
+    return row.get("password") or None
+
+
 async def mark_changed_by_student(student_id: str) -> None:
     """The student reset their own password — the saved one no longer works."""
     await db.student_credentials.update_one(

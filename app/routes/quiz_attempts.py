@@ -1,11 +1,16 @@
 from datetime import datetime, timezone
+from typing import Optional
 from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pymongo.errors import DuplicateKeyError
 
 from app.database.mongodb import db
 from app.core.security import get_current_student
-from app.models.quiz_attempt import StartAttempt, ProgressUpdate
+from app.models.quiz_attempt import StartAttempt, ProgressUpdate, ActivityEvent, ChatMessage, FeedbackIn
+from app.services.exam_chat import SENDER_STUDENT, clean_text, fetch_thread, message_doc, serialize_message
+from app.services.exam_monitor import capture_client_info
+from app.services.exam_builder import candidate_questions, public_question
+from app.services.exam_access import ensure_ip_allowed
 from app.services.scoring import calculate_score
 from app.services.ranking_scheduler import schedule_ranking_regen
 from app.services.results_visibility import results_visible
@@ -29,15 +34,15 @@ def serialize_attempt(attempt: dict) -> dict:
     return attempt
 
 
-def serialize_quiz(quiz: dict) -> dict:
+def serialize_quiz(quiz: dict, student_id: str | None = None) -> dict:
     """The quiz as sent to the student taking it — never with the answer key.
 
     Scoring happens server-side; `correct_answer` in this payload let anyone
-    read every answer from the network tab.
+    read every answer from the network tab. Exams that draw a different random
+    paper per candidate send only this student's questions.
     """
+    quiz["questions"] = [public_question(q) for q in candidate_questions(quiz, student_id)]
     quiz["_id"] = str(quiz["_id"])
-    for question in quiz.get("questions") or []:
-        question.pop("correct_answer", None)
     return quiz
 
 
@@ -146,7 +151,8 @@ async def _do_auto_submit(attempt: dict, attempt_id_str: str) -> dict:
 
     result = await calculate_score(
         attempt["quiz_id"],
-        attempt.get("answers", [])
+        attempt.get("answers", []),
+        attempt["student_id"],
     )
 
     # Fetch student to denormalize ranking scope fields onto submission
@@ -232,6 +238,7 @@ async def get_authenticated_student(student_id: str, token: dict) -> dict:
 @router.post("/start")
 async def start_attempt(
     payload: StartAttempt,
+    request: Request,
     token: dict = Depends(get_current_student),
 ):
     """
@@ -242,7 +249,21 @@ async def start_attempt(
     quiz = await get_quiz_or_404(payload.quiz_id)
 
     student = await get_authenticated_student(payload.student_id, token)
-    await enforce_quiz_access(quiz, student)
+    if payload.public_token:
+        if quiz.get("assign_to") != "links":
+            raise HTTPException(status_code=403, detail="This public exam link is not valid.")
+        student_link = await db.quiz_student_links.find_one({"token": payload.public_token})
+        if student_link:
+            if student_link.get("quiz_id") != payload.quiz_id:
+                raise HTTPException(status_code=403, detail="This public exam link is not valid.")
+            if student_link.get("student_id") != payload.student_id:
+                raise HTTPException(status_code=403, detail="This link is assigned to another student.")
+        elif payload.public_token != quiz.get("public_token"):
+            raise HTTPException(status_code=403, detail="This public exam link is not valid.")
+        public_link_access = True
+    else:
+        public_link_access = False
+    await enforce_quiz_access(quiz, student, public_link_access=public_link_access)
 
     # Block if already submitted
     existing_submission = await db.submissions.find_one({
@@ -255,13 +276,32 @@ async def start_attempt(
             detail="Quiz already submitted by this student"
         )
 
+    # An admin ended this attempt from the Exam Monitor — no second try.
+    if await db.quiz_attempts.find_one(
+        {"quiz_id": payload.quiz_id, "student_id": payload.student_id, "status": "terminated"},
+        {"_id": 1},
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="This attempt was terminated by an administrator"
+        )
+
+    client_info = capture_client_info(request)
+    ensure_ip_allowed(quiz, client_info.get("ip_address"))
+
     # Resume existing in-progress attempt
     existing_attempt = await db.quiz_attempts.find_one({
         "quiz_id": payload.quiz_id,
         "student_id": payload.student_id,
+        "public_link_access": public_link_access,
         "status": "in_progress"
     })
     if existing_attempt:
+        # Refresh where they're connecting from (e.g. reopened on another device)
+        await db.quiz_attempts.update_one(
+            {"_id": existing_attempt["_id"]}, {"$set": client_info}
+        )
+        existing_attempt.update(client_info)
         timer_info = _get_timer_info(existing_attempt)
 
         # If time already expired on resume, auto-submit now
@@ -276,12 +316,14 @@ async def start_attempt(
         return {
             "message": "Existing attempt resumed",
             "attempt": serialize_attempt(existing_attempt),
-            "quiz": serialize_quiz(quiz),
+            "quiz": serialize_quiz(quiz, payload.student_id),
             "timer": timer_info
         }
 
     # ── Build timer fields from quiz ──────────────────────────────────────────
     timer_mode: str = quiz.get("timer_mode", "none")
+    if timer_mode == "section":
+        timer_mode = "overall"                         # total minutes = sum of the section timers
     raw_timer_value = quiz.get("timer_value")          # stored as string e.g. "40"
     timer_value_int: int = _parse_timer_value(raw_timer_value)
 
@@ -319,6 +361,9 @@ async def start_attempt(
         # per-question mode
         "seconds_per_question": seconds_per_question,
         "current_question_started_at": now if timer_mode == "per-question" else None,
+
+        # ── Exam Monitor: ip_address, platform, browser, user_agent ───────────
+        **client_info,
     }
 
     result = await db.quiz_attempts.insert_one(attempt_payload)
@@ -329,7 +374,7 @@ async def start_attempt(
     return {
         "message": "Quiz attempt started",
         "attempt": serialize_attempt(attempt_payload),
-        "quiz": serialize_quiz(quiz),
+        "quiz": serialize_quiz(quiz, payload.student_id),
         "timer": timer_info
     }
 
@@ -413,6 +458,127 @@ async def save_progress(
     }
 
 
+# ─── Activity (tab leave / return) ────────────────────────────────────────────
+
+@router.post("/{attempt_id}/activity")
+async def log_activity(
+    attempt_id: str,
+    payload: ActivityEvent,
+    request: Request,
+    token: dict = Depends(get_current_student),
+):
+    """
+    The browser reports `left` (tab hidden / window blurred) and `returned`.
+    Feeds the Exam Monitor's Recent Activity list and counts as a heartbeat,
+    so a student who is merely on another tab isn't shown as dropped.
+    """
+    if not ObjectId.is_valid(attempt_id):
+        raise HTTPException(status_code=400, detail="Invalid Attempt ID format")
+
+    attempt = await db.quiz_attempts.find_one({"_id": ObjectId(attempt_id)})
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+
+    student = await get_authenticated_student(attempt["student_id"], token)
+
+    if attempt.get("status") != "in_progress":
+        return {"message": "Attempt is not in progress; event ignored"}
+
+    now = _now_utc()
+    await db.attempt_activity.insert_one({
+        "attempt_id": attempt_id,
+        "quiz_id": attempt["quiz_id"],
+        "student_id": attempt["student_id"],
+        "student_name": student.get("name"),
+        "event": payload.event,
+        "at": now,
+    })
+    await db.quiz_attempts.update_one(
+        {"_id": ObjectId(attempt_id)}, {"$set": {"last_activity_at": now}}
+    )
+    return {"message": "Activity recorded"}
+
+
+# ─── Proctor chat ─────────────────────────────────────────────────────────────
+
+async def _owned_attempt(attempt_id: str, token: dict) -> tuple[dict, dict]:
+    if not ObjectId.is_valid(attempt_id):
+        raise HTTPException(status_code=400, detail="Invalid Attempt ID format")
+    attempt = await db.quiz_attempts.find_one({"_id": ObjectId(attempt_id)})
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    student = await get_authenticated_student(attempt["student_id"], token)
+    return attempt, student
+
+
+@router.get("/{attempt_id}/chat")
+async def get_chat(
+    attempt_id: str,
+    after: Optional[str] = None,
+    token: dict = Depends(get_current_student),
+):
+    """
+    The student's thread with the proctor. Poll with `after=<last message id>`
+    to receive only new messages; fetching marks the admin's messages as read.
+    """
+    await _owned_attempt(attempt_id, token)
+    return {"messages": await fetch_thread(attempt_id, reader="student", after=after)}
+
+
+@router.post("/{attempt_id}/chat")
+async def send_chat(
+    attempt_id: str,
+    payload: ChatMessage,
+    token: dict = Depends(get_current_student),
+):
+    """Message the proctor. Only while the attempt is in progress."""
+    attempt, student = await _owned_attempt(attempt_id, token)
+    if attempt.get("status") != "in_progress":
+        raise HTTPException(status_code=400, detail="Chat is closed for this attempt")
+
+    doc = message_doc(attempt, student.get("name"), SENDER_STUDENT, clean_text(payload.text))
+    result = await db.attempt_chat.insert_one(doc)
+    doc["_id"] = result.inserted_id
+    return {"message": serialize_message(doc)}
+
+
+# ─── Post-exam feedback (separate from the proctor chat) ──────────────────────
+
+async def _feedback_gate(attempt_id: str, token: dict):
+    attempt, student = await _owned_attempt(attempt_id, token)
+    quiz = await db.quizzes.find_one({"_id": ObjectId(attempt["quiz_id"])}, {"settings": 1}) if ObjectId.is_valid(attempt["quiz_id"]) else None
+    enabled = bool(((quiz or {}).get("settings") or {}).get("allow_feedback"))
+    return attempt, student, enabled
+
+
+@router.get("/{attempt_id}/feedback")
+async def feedback_state(attempt_id: str, token: dict = Depends(get_current_student)):
+    """Whether to show the feedback pop-up after this attempt, and whether it was already answered."""
+    attempt, _student, enabled = await _feedback_gate(attempt_id, token)
+    done = await db.exam_feedback.find_one({"attempt_id": attempt_id}, {"_id": 1})
+    return {"enabled": enabled and attempt.get("status") != "in_progress", "submitted": bool(done)}
+
+
+@router.post("/{attempt_id}/feedback")
+async def send_feedback(attempt_id: str, payload: FeedbackIn, token: dict = Depends(get_current_student)):
+    """One rating + optional comment per finished attempt."""
+    attempt, student, enabled = await _feedback_gate(attempt_id, token)
+    if attempt.get("status") == "in_progress":
+        raise HTTPException(status_code=400, detail="Feedback opens once the exam is submitted")
+    if not enabled:
+        raise HTTPException(status_code=400, detail="Feedback is not enabled for this exam")
+    doc = {
+        "attempt_id": attempt_id, "quiz_id": attempt["quiz_id"], "student_id": attempt["student_id"],
+        "student_name": student.get("name"), "rating": payload.rating,
+        "comment": (payload.comment or "").strip(), "at": datetime.now(timezone.utc),
+    }
+    try:
+        await db.exam_feedback.insert_one(doc)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="You have already sent feedback for this exam")
+    return {"message": "Thank you for your feedback"}
+
+
 # ─── Resume Attempt ───────────────────────────────────────────────────────────
 
 @router.get("/resume/{quiz_id}/{student_id}")
@@ -427,13 +593,18 @@ async def resume_attempt(
     """
     quiz = await get_quiz_or_404(quiz_id)
     student = await get_authenticated_student(student_id, token)
-    await enforce_quiz_access(quiz, student, enforce_close=False)
-
     attempt = await db.quiz_attempts.find_one({
         "quiz_id": quiz_id,
         "student_id": student_id,
         "status": "in_progress"
     })
+    await enforce_quiz_access(
+        quiz,
+        student,
+        enforce_close=False,
+        public_link_access=bool(attempt and attempt.get("public_link_access")),
+        allow_active_attempt=bool(attempt),
+    )
 
     if not attempt:
         existing_submission = await db.submissions.find_one({
@@ -491,7 +662,13 @@ async def submit_attempt(
     quiz = await get_quiz_or_404(attempt["quiz_id"])
     # Same gate as starting, plus the deadline (with a short grace so a
     # submit sent right at the close still lands).
-    await enforce_quiz_access(quiz, student, close_grace=SUBMIT_GRACE)
+    await enforce_quiz_access(
+        quiz,
+        student,
+        close_grace=SUBMIT_GRACE,
+        public_link_access=bool(attempt.get("public_link_access")),
+        allow_active_attempt=True,
+    )
 
     if attempt.get("status") != "in_progress":
         raise HTTPException(
@@ -511,7 +688,8 @@ async def submit_attempt(
 
     result = await calculate_score(
         attempt["quiz_id"],
-        attempt.get("answers", [])
+        attempt.get("answers", []),
+        attempt["student_id"],
     )
 
     # Fetch student to denormalize ranking scope fields onto submission

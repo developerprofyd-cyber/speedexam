@@ -33,11 +33,20 @@ from .routes.payments import router as payments_router
 from .routes.blogs import router as blogs_router
 from .routes.groups import router as groups_router
 from .routes.admin import router as admin_router
+from .routes.exam_monitor import router as exam_monitor_router
+from .routes.exam_preview import router as exam_preview_router
 from .routes.sessions import router as sessions_router
 from .routes.competition_dates import router as competition_dates_router
 from .routes.email_prefs import router as email_prefs_router
 from .routes.chapter_videos import router as chapter_videos_router
 from .routes.promotions import router as promotions_router, admin_router as promotions_admin_router
+from .routes.question_bank import router as question_bank_router
+from .routes.admin_setup import router as admin_setup_router
+from .routes.admin_candidates import router as admin_candidates_router
+from .routes.admin_exams import router as admin_exams_router, public_router as public_exams_router
+from .routes.admin_reports import router as admin_reports_router
+from .routes.admin_settings import router as admin_settings_router, public_router as public_branding_router
+from .routes.notifications import admin_router as notifications_admin_router, router as notifications_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -204,14 +213,23 @@ async def limit_upload_size(request: Request, call_next):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    # Development only: the frontend is often opened through a VS Code / Dev Tunnel address.
+    allow_origin_regex=r"https://[a-z0-9.-]+\.devtunnels\.ms" if settings.ENVIRONMENT != "production" else None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "ngrok-skip-browser-warning"],
 )
 
 
 # ── Routers ────────────────────────────────────────────────────────────────────
 app.include_router(auth_router)
+app.include_router(admin_setup_router)
+app.include_router(admin_candidates_router)
+app.include_router(admin_exams_router)
+app.include_router(public_exams_router)
+app.include_router(admin_reports_router)
+app.include_router(admin_settings_router)
+app.include_router(public_branding_router)
 app.include_router(quiz_router)
 app.include_router(submission_router)
 app.include_router(ranking_router)
@@ -222,12 +240,17 @@ app.include_router(payments_router)
 app.include_router(blogs_router)
 app.include_router(groups_router)
 app.include_router(admin_router)
+app.include_router(exam_monitor_router)
+app.include_router(exam_preview_router)
 app.include_router(sessions_router)
 app.include_router(competition_dates_router)
 app.include_router(email_prefs_router)
 app.include_router(chapter_videos_router)
 app.include_router(promotions_router)
 app.include_router(promotions_admin_router)
+app.include_router(question_bank_router)
+app.include_router(notifications_admin_router)
+app.include_router(notifications_router)
 
 
 # ── Startup / Shutdown ────────────────────────────────────────────────────────

@@ -1054,7 +1054,7 @@ async def dashboard(student_id: str, token: dict = Depends(get_current_user)):
     if org_id:
         can_take_quizzes = student.get("licensed", True) is not False
     else:
-        can_take_quizzes = subscription_status == "active"
+        can_take_quizzes = subscription_status == "active" or bool(student.get("admin_managed"))
     # Same account rule the quiz start enforces, so the dashboard never offers
     # a quiz the student will be refused at the last screen.
     from app.services.quiz_schedule import account_blocked

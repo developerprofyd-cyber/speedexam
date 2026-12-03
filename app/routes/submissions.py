@@ -70,7 +70,8 @@ async def submit_quiz(
 
     result = await calculate_score(
         submission.quiz_id,
-        answers
+        answers,
+        submission.student_id,
     )
 
     payload = {

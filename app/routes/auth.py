@@ -113,7 +113,12 @@ def _student_token(user: dict) -> str:
 
 async def _login_student(user: dict, password: str) -> dict:
     """Shared student login: verify password, enforce email verification."""
-    if not await asyncio.to_thread(verify_password, password, user["password"]):
+    ok = await asyncio.to_thread(verify_password, password, user["password"])
+    if not ok and password != password.strip():
+        # Copying a password out of an email or chat often drags a space or line break along.
+        # Only tried after the exact text failed, so a password that really has one still works.
+        ok = await asyncio.to_thread(verify_password, password.strip(), user["password"])
+    if not ok:
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
     # --- Email verification (OTP) on first login — temporarily disabled ---
@@ -261,6 +266,10 @@ async def admin_login(admin: AdminLogin):
             status_code=401,
             detail="Invalid credentials"
         )
+
+    if db_user.get("status") == "suspended":
+        raise HTTPException(status_code=403, detail="This account is blocked. Please contact an administrator.")
+    await db.users.update_one({"_id": db_user["_id"]}, {"$set": {"last_login_at": datetime.utcnow()}})
 
     token = create_access_token({
         "user_id": str(db_user["_id"]),

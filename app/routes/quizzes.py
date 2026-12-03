@@ -32,6 +32,8 @@ from app.services.quiz_schedule import (
 )
 from app.core.config import settings
 
+from app.services.exam_builder import candidate_questions, public_question
+
 router = APIRouter(
     prefix="/quizzes",
     tags=["Quizzes"]
@@ -303,6 +305,8 @@ async def get_quiz(
                 )
             window = await org_window(quiz["_id"], student_org_id)
             quiz = overlay_window(quiz, window)
+        elif student.get("admin_managed"):
+            pass  # added by an admin: no payment or self-booked start time needed
         else:
             # Solo students must hold their own paid annual access.
             if student.get("subscription_status") != "active":
@@ -413,8 +417,7 @@ async def get_quiz(
         # server-side in /submissions/submit. Reading it here (e.g. from the
         # network tab) would let a student see every answer before
         # submitting.
-        for question in quiz.get("questions", []):
-            question.pop("correct_answer", None)
+        quiz["questions"] = [public_question(q) for q in candidate_questions(quiz, student_id)]
 
     return quiz
 

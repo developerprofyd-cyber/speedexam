@@ -73,6 +73,23 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     ("quiz_attempts", [("quiz_id", ASCENDING), ("status", ASCENDING)],
      {"name": "quiz_id_1_status_1"}),
 
+    # Exam Monitor: date-range scan of attempts, newest first.
+    ("quiz_attempts", [("started_at", DESCENDING)], {"name": "started_at_-1"}),
+
+    # Exam Monitor Recent Activity feed + per-attempt event log.
+    ("attempt_activity", [("at", DESCENDING)], {"name": "at_-1"}),
+    ("attempt_activity", [("attempt_id", ASCENDING), ("at", DESCENDING)],
+     {"name": "attempt_id_1_at_-1"}),
+
+    # Exam Monitor Chat View: thread fetch (`_id > after`) and unread counts.
+    ("attempt_chat", [("attempt_id", ASCENDING), ("_id", ASCENDING)],
+     {"name": "attempt_id_1__id_1"}),
+    ("attempt_chat", [("attempt_id", ASCENDING), ("sender", ASCENDING), ("read", ASCENDING)],
+     {"name": "attempt_id_1_sender_1_read_1"}),
+
+    ("exam_feedback", [("attempt_id", ASCENDING)], {"name": "attempt_id_1", "unique": True}),
+    ("exam_feedback", [("at", DESCENDING)], {"name": "at_-1"}),
+
     # ── quiz schedules ───────────────────────────────────────────────────────
     # quiz_reminders: find({"opens_at": {"$gt": .., "$lte": ..}}) every minute.
     ("org_quiz_schedules", [("opens_at", ASCENDING)], {"name": "opens_at_1"}),
@@ -159,6 +176,15 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     # ── notifications ────────────────────────────────────────────────────────
     ("notifications", [("student_id", ASCENDING)], {"name": "student_id_1"}),
 
+    # ── announcements (admin "Notifications") ─────────────────────────────────
+    ("announcements", [("audience.type", ASCENDING), ("audience.value", ASCENDING)],
+     {"name": "audience_1"}),
+
+    # ── exams ────────────────────────────────────────────────────────────────
+    # Public share links: one exam per token (only exams assigned to Links have one).
+    ("quizzes", [("public_token", ASCENDING)],
+     {"name": "uniq_public_token", "unique": True, "partialFilterExpression": {"public_token": {"$type": "string"}}}),
+
     # ── uniqueness ───────────────────────────────────────────────────────────
     # The find_one-then-insert checks in the routes can't stop two requests
     # that arrive together; these make the database refuse the second one
@@ -209,6 +235,18 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict]] = [
     # row once expires_at passes.
     ("signup_attempts", [("expires_at", ASCENDING)],
      {"name": "expires_at_ttl", "expireAfterSeconds": 0}),
+
+    # ── question bank ────────────────────────────────────────────────────────
+    ("bank_questions", [("section_id", ASCENDING), ("_id", DESCENDING)],
+     {"name": "section_id_1__id_-1"}),
+    ("bank_questions", [("direction_id", ASCENDING)], {"name": "direction_id_1"}),
+    ("bank_questions", [("difficulty", ASCENDING)], {"name": "difficulty_1"}),
+    ("bank_questions", [("type", ASCENDING), ("status", ASCENDING)],
+     {"name": "type_1_status_1"}),
+    ("bank_questions", [("tags", ASCENDING)], {"name": "tags_1"}),
+    # Names are unique case-insensitively (name_key is the lower-cased name).
+    ("bank_sections", [("name_key", ASCENDING)], {"name": "uniq_name_key", "unique": True}),
+    ("bank_difficulties", [("name_key", ASCENDING)], {"name": "uniq_name_key", "unique": True}),
 
     # ── quiz_reminders ───────────────────────────────────────────────────────
     # One "starts in 1 hour" email per student per booked start time; the
