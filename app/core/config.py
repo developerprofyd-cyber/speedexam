@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     SPACES_ACCESS_KEY: Optional[str] = None
     SPACES_SECRET_KEY: Optional[str] = None
 
+    # Uploaded paper PDFs (routes/papers.py): <id>.pdf and <id>.preview.pdf.
+    PAPERS_DIR: str = "storage/papers"
+
     FRONTEND_URL: str = "http://localhost:3000"
     # Where candidates sign in: the same address as the admin site, which serves /candidate/...
     # Sign-in emails to candidates link here.

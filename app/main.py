@@ -47,6 +47,8 @@ from .routes.admin_exams import router as admin_exams_router, public_router as p
 from .routes.admin_reports import router as admin_reports_router
 from .routes.admin_settings import router as admin_settings_router, public_router as public_branding_router
 from .routes.notifications import admin_router as notifications_admin_router, router as notifications_router
+from .routes.papers import admin_router as papers_admin_router, public_router as papers_public_router
+from .routes.admin_paper_sheets import router as paper_sheets_admin_router
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -251,6 +253,9 @@ app.include_router(promotions_admin_router)
 app.include_router(question_bank_router)
 app.include_router(notifications_admin_router)
 app.include_router(notifications_router)
+app.include_router(papers_admin_router)
+app.include_router(papers_public_router)
+app.include_router(paper_sheets_admin_router)
 
 
 # ── Startup / Shutdown ────────────────────────────────────────────────────────

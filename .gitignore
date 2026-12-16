@@ -34,3 +34,6 @@ loadtest/config.json
 loadtest/report*.csv
 loadtest/report*.html
 
+
+# Uploaded paper PDFs (local runs)
+storage/
